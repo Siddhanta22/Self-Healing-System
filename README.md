@@ -1,200 +1,133 @@
-# Self-Healing Database
+# Self-Heal
 
-An AI-assisted system for diagnosing PostgreSQL errors: it doesn't just log failures, it explains them and suggests fixes.
+**Errors that arrive already explained.**
 
-## Overview
+Self-Heal is an automated debugging system for backend services. The moment an error is caught, it classifies the error, checks it against everything the system has seen before, works out what it means, and posts the cause, a severity label and a suggested fix to Slack. By the time an engineer opens the alert, the first stage of debugging is already done.
 
-The Self-Healing Database Backend is a full-stack error-handling system for PostgreSQL. Instead of just printing errors to a terminal or a log file, it uses an LLM and vector search to:
+This version is built and demonstrated on PostgreSQL errors. The pipeline itself (catch, classify, retrieve similar past errors, explain, alert) is not tied to a database, and the same approach can be pointed at other parts of a backend. See [Scope](#scope).
 
-- Log structured metadata about every error
-- Generate a plain-English explanation and a suggested fix
-- Alert developers in real time via Slack
-- Let users ask follow-up questions through a chatbot for recurring or unresolved issues
+## What I set out to build
 
-## Why This Project
+Most of the time spent debugging goes to reading, not fixing: finding the error, working out what it means, and checking whether it has happened before. The goal was to take that work out of the loop, so an engineer starts at "which fix do I apply?" instead of "what is this?".
 
-Most backend systems are reactive — they crash, log an error, and leave the debugging to a human. This project explores a more proactive approach:
+- **Shorter path from failure to understanding.** The explanation arrives with the alert, not after a search.
+- **A system that remembers.** Every error is embedded and stored, so past incidents are searchable by meaning and feed into the next explanation.
+- **Trustworthy by design.** Severity and category come from fixed rules, so the same error always gets the same label. The LLM explains and suggests, and a human decides what to apply.
 
-- Categorizes errors deterministically via rule-based logic, not the LLM
-- Learns from past incidents using vector search (FAISS), with a calibrated relevance threshold so irrelevant history isn't forced into context
-- Provides an interactive chatbot for deeper exploration, grounded in live error logs and database stats
-- Sends Slack alerts with severity levels and AI-generated fix suggestions
+## Debugging today vs. with Self-Heal
 
-## System Architecture
+| | Traditional debugging | With Self-Heal |
+|---|---|---|
+| **How you find out** | The error sits in a log file or ticket backlog until someone looks | A Slack alert at the moment it happens |
+| **Understanding it** | Copy the stack trace into a search engine or an LLM and read through threads | A plain explanation of the cause comes with the alert |
+| **Triage** | The engineer judges how serious it is | A LOW, MEDIUM or HIGH label from fixed rules, the same every time |
+| **Past incidents** | Depends on someone remembering or searching old tickets | Similar past errors are found by vector search and used in the explanation |
+| **First fix** | Start from scratch | A suggested fix and prevention steps written for that category of error |
+| **Follow-up questions** | Open a new tab and re-explain the context | A chatbot link in the alert, which already knows the recent errors and database stats |
+| **Knowledge over time** | Stays in people's heads or buried in tickets | Every error is added to the index, so the next one is explained with more context |
 
-```mermaid
-graph TD
-    A[Client] --> B[Application Layer<br/>Frontend + Backend]
-    B --> C[View / Add Records]
-    B --> D[DBMS<br/>PostgreSQL]
-    B --> E[Error Logger]
-    D --> E
-    E --> F[Vector DB<br/>FAISS]
-    F --> G[Embedded error msg]
-    F --> H[LLM API<br/>OpenAI GPT-3.5]
-    H --> I[Explain this error]
-    H --> J[Slack Alert<br/>Notification & Fix]
-    
-    style A fill:#e1f5fe
-    style B fill:#f3e5f5
-    style D fill:#e8f5e8
-    style E fill:#fff3e0
-    style F fill:#fce4ec
-    style H fill:#e0f2f1
-    style J fill:#f1f8e9
+Self-Heal doesn't replace the engineer, and it doesn't apply fixes on its own. It gets them to the point of making the decision, faster.
+
+## What it does
+
+- **Catches the error** at the moment it happens and stores it in an `error_logs` table with its code, message and source.
+- **Classifies it** into one of seven categories with a severity (LOW, MEDIUM, HIGH). This uses fixed rules, not the LLM, so the label is always the same for the same error.
+- **Looks up similar past errors** using vector search, so the explanation can build on what has already been seen.
+- **Explains it and suggests a fix** using GPT-3.5, with a prompt written for that category of error.
+- **Posts the result to Slack**, with a link to a chatbot for follow-up questions.
+- **Gives you a dashboard** with employee records, error counts, severity badges and a read-only SQL box.
+
+The app that triggers the errors is a small employee directory (add and view employees). It exists so the whole pipeline can be run and demoed end to end against a real PostgreSQL database.
+
+## Scope
+
+Self-Heal is a pipeline with a source plugged into the front of it. PostgreSQL is the first source, and it is the only one implemented today.
+
+| Stage | Depends on the error source? |
+|---|---|
+| Catch the error and log it | Yes: each source needs its own hook (here, the Flask route handlers) |
+| Classify and assign severity | Yes: the rules are specific to the source (here, PostgreSQL SQLSTATE codes) |
+| Category-specific prompt | Yes: a lock error and an application exception need different advice |
+| Embed, search past errors, explain | No |
+| Slack alert and chatbot | No |
+
+Adding another source, such as application exceptions or a terminal or log stream, means writing its catch hook, its classification rules and its prompts. The retrieval, explanation and alerting stages are reused as they are. That extension is planned (see [Future scope](#future-scope)), not built.
+
+## What an alert looks like
+
+```
+LOCK_CONTENTION Error (Severity: MEDIUM)
+Error Code: LOCK_NOT_AVAILABLE
+Source: add_employee
+Error Details:
+  Table lock detected while inserting employee (name=..., email=..., department=...):
+  canceling statement due to lock timeout
+Auto-fixable: No
+
+Expert Analysis:
+  <what the lock is, likely cause, how to find the blocking session,
+   how to fix it and how to prevent it>
+
+Need more help? Open the Self-Healing Chatbot
 ```
 
-### Pipeline Flow
+## How it works
 
-1. **Set up the application** (frontend + backend) connected to PostgreSQL
-2. **Handle database operations** (view/add) and use error loggers to catch real-time errors
-3. **Embed** the error message and store it in a vector DB
-4. **Wrap** the error in a category-specific instructional prompt, re-embed it as the retrieval query, and compare it against stored vectors using a calibrated similarity threshold
-5. **Use an LLM** to convert the technical error into a plain-English explanation and suggested fix, grounded in relevant history when it exists
-6. **Send the response to Slack**, with severity assigned separately via deterministic rules
+```mermaid
+graph LR
+    A[Database error] --> B[Log to Postgres]
+    B --> C[Classify by SQLSTATE]
+    C --> D[Wrap in category prompt]
+    D --> E[Search FAISS for similar past errors]
+    E --> F[GPT-3.5 explains and suggests a fix]
+    F --> G[Slack alert]
+    B --> H[Embed and store in FAISS]
+```
 
-### Core Capabilities
+1. **Catch and log.** Flask route handlers catch the exception. The error goes into the `error_logs` table.
+2. **Classify.** PostgreSQL attaches a standard five-character SQLSTATE code to every error (for example `23505` for a duplicate key, `55P03` for a lock timeout). The code is looked up in a table to get the category and severity. If an error has no code, a fallback matches whole words in the message.
+3. **Build the prompt.** Each category has its own prompt, such as "You are a database expert specializing in data integrity", so a lock error and a permissions error get different advice.
+4. **Find similar past errors.** The prompt is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. Matches are kept only if their squared L2 distance is 1.0 or less. In testing, related errors scored about 0.5 and unrelated text scored about 1.9, so anything above 1.0 is treated as unrelated. If nothing passes, the LLM answers from its own knowledge.
+5. **Explain.** The question and any matching past errors go to GPT-3.5, through a LangChain pipeline.
+6. **Alert.** The answer is posted to a Slack incoming webhook. Every new error is also embedded and added to FAISS, so the next similar error has more to draw on.
 
-| Feature | Description |
+### Error categories
+
+| Category | Severity | Example trigger |
+|---|---|---|
+| DUPLICATE_DATA | LOW | Inserting an email that already exists |
+| LOCK_CONTENTION | MEDIUM | Lock timeout or deadlock |
+| QUERY_SYNTAX | MEDIUM | Malformed SQL |
+| CONSTRAINT_VIOLATION | MEDIUM | Foreign key, not-null or check failure |
+| PERMISSION_ERROR | HIGH | Insufficient privilege |
+| RESOURCE_EXHAUSTION | HIGH | Out of memory, too many connections, disk full |
+| CONNECTION_ISSUE | HIGH | Connection refused or dropped |
+
+Anything that doesn't match is labelled `UNKNOWN` (MEDIUM) and still gets an explanation.
+
+## Tech stack
+
+| Layer | Tools |
 |---|---|
-| AI-powered debugging | GPT-3.5 interprets and explains database errors with category-specific prompts |
-| LangChain + FAISS integration | Retrieves similar past errors, filtered by a calibrated relevance threshold |
-| Error logging | Logs detailed error metadata to PostgreSQL with rule-based categorization |
-| Slack notifications | Real-time alerts with severity levels and AI-generated analysis |
-| Chatbot | Read-only database queries (SELECT-only) plus context-aware responses |
-| Web frontend | Flask + vanilla JS interface with live database and error statistics |
-| Error categorization | 7 error types with severity levels and auto-fixable indicators |
-| Database analytics | Live dashboard with employee/error counts, severity breakdown, and a read-only SQL query interface |
+| Backend | Python, Flask, psycopg2 |
+| Database | PostgreSQL |
+| Vector search | FAISS (exact search, `IndexFlatL2`) |
+| LLM and embeddings | OpenAI GPT-3.5-turbo, `text-embedding-3-small` |
+| Orchestration | LangChain |
+| Alerts | Slack incoming webhooks |
+| Frontend | Flask templates (Jinja2), vanilla JavaScript, plain CSS, no build step |
 
-### Built With
-
-- **Backend**: Flask, psycopg2, PostgreSQL
-- **AI stack**: OpenAI GPT-3.5-turbo, `text-embedding-3-small`, LangChain, FAISS
-- **Frontend**: Flask templates (HTML/CSS/vanilla JS), no build step
-- **Monitoring**: Slack webhooks
-- **Architecture**: Modular, REST API-based
-
-## Use Cases
-
-This was built as a personal project to work through the full mechanics of a RAG pipeline end to end — embeddings, retrieval scoring, prompt construction, and where each part can silently fail — applied to a concrete problem (database error triage) rather than a toy example. It's not deployed to production and doesn't handle live traffic.
-
-## Future Enhancements
-
-**Completed:**
-- Migrated from Streamlit to a single Flask + vanilla JS frontend (removed two duplicate Streamlit implementations)
-- Smart error categorization with expert-level responses
-- Read-only database query interface, restricted to SELECT statements
-- Enhanced Slack notifications with severity levels
-- Live error-log dashboard with severity, category, and auto-fixable stats
-- Calibrated similarity-threshold filtering so RAG retrieval falls back to the LLM's own knowledge on novel errors instead of forcing irrelevant context
-- Fixed a stored XSS vulnerability in the employee records table
-
-**Planned:**
-- Auto-recovery: automatic retry logic for transient errors, with LLM-proposed fixes gated behind a PR for human review rather than auto-applied
-- Health monitoring: system metrics dashboard with alerts
-- Error analytics: trend analysis and predictive insights
-- Hardened SQL query validation (the current SELECT-only check is a keyword-based guard, not a real parser)
-- Docker deployment: containerized deployment with docker-compose
-
-## Debugging & Issue Resolution
-
-### Real-World Problem: Cascading Database Timeouts
-
-**The Issue:**
-During development, cascading timeout errors were initially misdiagnosed as missing database indexes. The system was actually experiencing:
-- Connection pool exhaustion
-- Silent row lock contention
-- Cascading failures across multiple endpoints
-
-**Debugging Process:**
-
-1. **Local reproduction:**
-   ```bash
-   python3 db_app.py
-   # Trigger multiple concurrent requests to cause lock contention
-   ```
-
-2. **Added monitoring and tracing:**
-   ```python
-   # Set lock timeout to prevent long waits
-   cur.execute("SET lock_timeout = '5s';")
-   
-   # Enhanced error logging with context
-   INSERT INTO error_logs (error_code, error_message, source, created_at)
-   VALUES ('LOCK_CONTENTION', error_msg, 'add_employee', NOW());
-   ```
-
-3. **Root cause analysis:**
-   - **Problem**: Background processes holding row locks too long
-   - **Symptom**: Connection pool starvation causing timeouts
-   - **Impact**: Initially misdiagnosed as an indexing issue
-
-4. **Solution implemented:**
-   - Lock timeout configuration (`SET lock_timeout = '5s'`)
-   - Enhanced error categorization for lock contention
-
-**Key Learnings:**
-- Reproduce issues locally before fixing
-- Monitor connection pool behavior during debugging
-- Use error categorization to prevent alert storms
-
-**Tools Used:**
-- PostgreSQL query logs
-- Flask error handlers
-- Slack notifications for real-time monitoring
-- FAISS vector store for error pattern matching
-
-### Real-World Problem: Keyword Classification Misfiled Lock Timeouts
-
-**The Issue:**
-While demo-testing, a lock-timeout error ("canceling statement due to lock timeout") was classified as `CONNECTION_ISSUE` instead of `LOCK_CONTENTION`. The message contains both "lock" and "timeout", and the old classifier was an `if/elif` chain over substrings that checked connection keywords first. The damage compounded: the wrong category selected the wrong prompt template, so the LLM confidently gave network/firewall/credential advice for what was a table lock.
-
-**Solution Implemented:**
-- Classification now keys on PostgreSQL's SQLSTATE code (`e.pgcode`) via an exact-match lookup table (`SQLSTATE_CATEGORY_MAP`), which is unambiguous and independent of message wording.
-- Keyword matching remains only as a fallback, now using whole-word matching. A second, related failure surfaced during verification: an unrelated error ending in "transaction **block**" was matching "lock" as a substring.
-- Fixed a related reliability bug found while testing: one failing statement left the app's shared database connection in an aborted transaction, so every later request failed until restart. Each request now ends any unfinished transaction.
-
-**Key Learnings:**
-- Substring matching over free-text messages is fragile; prefer structured error codes when the system provides them.
-- A wrong classification doesn't just mislabel — it steers everything downstream (prompt choice, LLM advice, alert severity).
-
-### Real-World Problem: RAG Retrieval Had No Relevance Threshold
-
-**The Issue:**
-The FAISS retriever always returned the top-4 nearest vectors regardless of how similar they actually were. For a genuinely novel error type, the LLM still received 4 "similar" historical errors as context even when none of them were actually related — risking a misleading fix instead of a clean, knowledge-based answer.
-
-**Debugging Process:**
-1. **Empirical calibration:** embedded a known near-duplicate error alongside a completely unrelated query and compared the raw FAISS distance scores:
-   ```python
-   vectorstore.similarity_search_with_score(query, k=4)
-   # Related errors:   distance ~ 0.53
-   # Unrelated text:   distance ~ 1.85-2.05
-   ```
-2. **Root cause:** LangChain's default `as_retriever()` has no relevance/score threshold — it always returns the k nearest vectors, no matter how far away they are.
-
-**Solution Implemented:**
-- Replaced the retriever with a custom step (`retrieve_with_threshold`) that discards any match with a distance above `1.0`, a cutoff chosen from the empirical gap between the two clusters above.
-- Updated the prompt so that when nothing passes the threshold, the LLM is explicitly told to answer from its own knowledge instead of refusing.
-
-**Key Learnings:**
-- Default retriever settings don't fail loudly — "no good match" silently becomes "return the 4 least-bad matches," which quietly degrades output quality.
-- Calibrating thresholds empirically, rather than guessing a number, makes the cutoff defensible and tunable later.
-
-## Developer's Note
-
-This project was built to understand every component deeply, not just to produce a working app — from PostgreSQL locking to vector retrieval and LLM behavior. It's a personal/portfolio project, not a production system.
-
-## Quickstart
+## Run it locally
 
 ### Prerequisites
-- Python 3.10+
-- PostgreSQL database
-- OpenAI API key
-- Slack webhook (optional)
 
-### Setup
+- Python 3.10 or newer
+- A running PostgreSQL instance
+- An OpenAI API key
+- A Slack incoming webhook URL (required: the app reads `SLACK_WEBHOOK` at startup and won't start without it)
 
-1) **Create database and tables:**
+### 1. Create the database
+
 ```sql
 CREATE DATABASE self_healing_app;
 \c self_healing_app;
@@ -213,43 +146,79 @@ CREATE TABLE error_logs (
   error_message TEXT NOT NULL,
   source TEXT,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  severity TEXT -- reserved; severity is computed live, not currently persisted here
+  severity TEXT -- reserved; severity is currently computed on the fly, not stored
 );
 ```
 
-2) **Configure environment:**
+### 2. Configure environment variables
+
+Create a `.env` file in the project root. It is gitignored.
+
 ```bash
-# Create .env file
 OPENAI_API_KEY=sk-your-key-here
 SLACK_WEBHOOK=https://hooks.slack.com/services/xxx/yyy/zzz
 DATABASE_URL=postgresql+psycopg2://user:pass@localhost:5432/self_healing_app
 CHATBOT_URL=http://127.0.0.1:5000/chat
 ```
 
-3) **Install and run:**
+`CHATBOT_URL` is the link placed in each Slack alert. Change it if you run the app somewhere other than your own machine.
+
+### 3. Install and start
+
 ```bash
 pip install -r requirements.txt
 python3 db_app.py
 ```
 
-4) **Access the application:**
-- **Dashboard**: `http://127.0.0.1:5000/` — view/add employees, live error diagnostics
-- **Chatbot**: `http://127.0.0.1:5000/chat` — AI assistant with database queries (also linked directly from each Slack alert)
+### 4. Open it
 
-## Key Features
+- Dashboard: `http://127.0.0.1:5000/`
+- Chatbot: `http://127.0.0.1:5000/chat`
 
-### Smart Error Handling
-- **7 error categories**: DUPLICATE_DATA, CONNECTION_ISSUE, LOCK_CONTENTION, PERMISSION_ERROR, QUERY_SYNTAX, CONSTRAINT_VIOLATION, RESOURCE_EXHAUSTION
-- **Severity levels**: LOW, MEDIUM, HIGH — assigned deterministically, not by the LLM. Classification is an exact lookup on PostgreSQL's standardized SQLSTATE error code; whole-word keyword matching on the message is only a fallback for errors that carry no SQLSTATE
-- **Auto-fixable detection**: flags errors that could plausibly be resolved automatically (not yet wired to any automated action)
+On macOS, use `127.0.0.1` rather than `localhost`. The AirPlay Receiver service listens on port 5000 and answers `localhost` requests with a 403.
 
-### Intelligent Chatbot
-- **Real-time database context**: automatically includes current stats and recent error logs
-- **Read-only query interface**: restricted to SELECT statements via a keyword-based guard
-- **Category-specific prompts**: tailored instructions per error category
-- **Accessed via Slack**: not exposed as a primary nav item on the dashboard — reached through the "Open the Self-Healing Chatbot" link in each Slack alert, keeping the main UI focused on data entry and diagnostics
+### 5. Trigger an error
 
-### Slack Integration
-- Structured alerts with severity indicators
-- AI-generated explanations and actionable recommendations
-- Direct link to the chatbot for deeper troubleshooting
+- **Duplicate key:** add an employee, then add another with the same email.
+- **Lock timeout:** in `psql`, run `BEGIN; LOCK TABLE employee IN ACCESS EXCLUSIVE MODE;` and leave the transaction open. Then add an employee from the dashboard. After 5 seconds the insert times out and an alert is posted. Run `ROLLBACK;` to release the lock.
+
+## Project layout
+
+| Path | Purpose |
+|---|---|
+| `db_app.py` | The whole application: routes, error classification, RAG pipeline, Slack alerts |
+| `templates/` | Dashboard (`index.html`) and chatbot (`chat.html`) |
+| `static/styles.css` | Styling |
+| `error_vectordb.py`, `empty_vectordb.py`, `llm.py` | Standalone helper scripts from development (adding one error to the index, rebuilding the index from `error_logs`, and a retrieval test) |
+| `faiss_index/` | The vector index on disk, created at runtime and gitignored |
+
+## Known limitations
+
+- Not deployed anywhere. It runs locally and doesn't handle live traffic.
+- The app uses one shared database connection and has no connection pool. It is reset between requests, but it would not hold up under concurrent load.
+- The chatbot's SQL box accepts SELECT statements only, but this is a keyword check and not a real SQL parser.
+- Error messages are sent to OpenAI as written. If they contain personal data such as email addresses, that data leaves the system, and nothing scrubs it first.
+- The LLM's answer is not checked before it goes to Slack. A confident but wrong fix is possible, which is why nothing is applied automatically.
+- A Slack failure is not retried, and repeated identical errors are not grouped together.
+- Only the add-employee path is wired into error handling, and of the seven categories only duplicate-data and lock errors have been tested end to end.
+- `auto_fixable` is a label shown in the alert. No code acts on it yet.
+
+## Future scope
+
+**Fixes**
+- **Tiered auto-recovery.** Mechanical fixes, such as retrying a transient connection error, would run automatically. Fixes written by the LLM would be opened as a pull request for a human to review. Sensitive categories, such as permissions, would stay notify-only.
+- **Check the LLM's output** before posting, for example confirming that suggested SQL parses.
+
+**Coverage**
+- **More error sources.** Catch errors from the wider backend, such as application exceptions, terminal output and log streams, not just database calls. Classification and prompts would then depend on the source as well as the error type.
+- **More SQLSTATE codes** in the category table, such as a missing table or column.
+
+**Reliability**
+- Connection pooling, and moving the LLM and Slack steps to a background task so requests don't wait several seconds.
+- Slack retries and de-duplication of repeated alerts.
+- Scrubbing personal data from error messages before they reach the LLM.
+- A real SQL parser for the chatbot's query box.
+
+**Operations**
+- Error trend dashboards, and alerts when error rates spike.
+- Docker and docker-compose for one-command setup.
