@@ -66,3 +66,5 @@ faiss_index/
 # Temporary files
 *.tmp
 *.temp
+# Screenshots dropped into the project folder
+Screenshot*.png

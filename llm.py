@@ -1,3 +1,4 @@
+import os
 from langchain_community.vectorstores import FAISS 
 from dotenv import load_dotenv
 load_dotenv()   
@@ -9,7 +10,7 @@ from langchain_core.runnables import RunnablePassthrough
 embedder = OpenAIEmbeddings(model="text-embedding-3-small")  
 vectorstore = FAISS.load_local("faiss_index", embedder, allow_dangerous_deserialization=True)    #load_local tells langchain to load the index from the local directory
 
-llm = ChatOpenAI(model="gpt-3.5-turbo", temperature=0.3)  
+llm = ChatOpenAI(model=os.environ.get("OPENAI_CHAT_MODEL", "gpt-4o-mini"), temperature=0.3)  
 
 # Create RAG chain using LCEL (replaces deprecated RetrievalQA)
 retriever = vectorstore.as_retriever()
