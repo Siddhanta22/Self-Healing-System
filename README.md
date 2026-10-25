@@ -33,9 +33,9 @@ Self-Heal doesn't replace the engineer, and it doesn't apply fixes on its own. I
 - **Catches the error** at the moment it happens and stores it in an `error_logs` table with its code, message and source.
 - **Classifies it** into one of seven categories with a severity (LOW, MEDIUM, HIGH). This uses fixed rules, not the LLM, so the label is always the same for the same error.
 - **Looks up similar past errors** using vector search, so the explanation can build on what has already been seen.
-- **Explains it and suggests a fix** using GPT-3.5, with a prompt written for that category of error.
+- **Explains it and suggests a fix** using an OpenAI chat model (`gpt-4o-mini` by default), with a prompt written for that category of error.
 - **Posts the result to Slack**, with a link to a chatbot for follow-up questions.
-- **Gives you a dashboard** with employee records, error counts, severity badges and a read-only SQL box.
+- **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, filters by severity and category, repeat counts, a detail view for each error (full message, how often it has happened, similar past errors), and toast messages for new errors. The chatbot page has starter questions, Markdown answers with copy buttons, a "Based on" line under each answer, and a banner when it was opened from a particular error (from the dashboard or a Slack alert). Its read-only SQL box shows results as a table and has example queries.
 
 The app that triggers the errors is a small employee directory (add and view employees). It exists so the whole pipeline can be run and demoed end to end against a real PostgreSQL database.
 
@@ -79,7 +79,7 @@ graph LR
     B --> C[Classify by SQLSTATE]
     C --> D[Wrap in category prompt]
     D --> E[Search FAISS for similar past errors]
-    E --> F[GPT-3.5 explains and suggests a fix]
+    E --> F[LLM explains and suggests a fix]
     F --> G[Slack alert]
     B --> H[Embed and store in FAISS]
 ```
@@ -87,9 +87,9 @@ graph LR
 1. **Catch and log.** Flask route handlers catch the exception. The error goes into the `error_logs` table.
 2. **Classify.** PostgreSQL attaches a standard five-character SQLSTATE code to every error (for example `23505` for a duplicate key, `55P03` for a lock timeout). The code is looked up in a table to get the category and severity. If an error has no code, a fallback matches whole words in the message.
 3. **Build the prompt.** Each category has its own prompt, such as "You are a database expert specializing in data integrity", so a lock error and a permissions error get different advice.
-4. **Find similar past errors.** The prompt is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. Matches are kept only if their squared L2 distance is 1.0 or less. In testing, related errors scored about 0.5 and unrelated text scored about 1.9, so anything above 1.0 is treated as unrelated. If nothing passes, the LLM answers from its own knowledge.
-5. **Explain.** The question and any matching past errors go to GPT-3.5, through a LangChain pipeline.
-6. **Alert.** The answer is posted to a Slack incoming webhook. Every new error is also embedded and added to FAISS, so the next similar error has more to draw on.
+4. **Find similar past errors.** The error text, with email addresses and quoted values masked, is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. This lookup happens *before* the new error is stored, so an error is never matched against itself. Matches are kept only if their squared L2 distance is 0.5 or less. In testing, the same error with different values scored 0.0, closely related errors 0.3 to 0.4, different errors on the same table 0.6 and up, and unrelated text 1.9 and up. If nothing passes, the LLM answers from its own knowledge.
+5. **Explain.** The error and any matching past errors go to the chat model through a LangChain pipeline, with a prompt that asks for a short Slack-sized answer.
+6. **Alert.** The answer is converted from Markdown to Slack formatting and posted to a Slack incoming webhook. Steps 4 to 6 run in a background thread, so the request that hit the error gets its response immediately. The error is then added to FAISS (once per distinct error), so the next similar error has more to draw on.
 
 ### Error categories
 
@@ -112,7 +112,7 @@ Anything that doesn't match is labelled `UNKNOWN` (MEDIUM) and still gets an exp
 | Backend | Python, Flask, psycopg2 |
 | Database | PostgreSQL |
 | Vector search | FAISS (exact search, `IndexFlatL2`) |
-| LLM and embeddings | OpenAI GPT-3.5-turbo, `text-embedding-3-small` |
+| LLM and embeddings | OpenAI chat model (`OPENAI_CHAT_MODEL`, default `gpt-4o-mini`), `text-embedding-3-small` |
 | Orchestration | LangChain |
 | Alerts | Slack incoming webhooks |
 | Frontend | Flask templates (Jinja2), vanilla JavaScript, plain CSS, no build step |
@@ -146,7 +146,8 @@ CREATE TABLE error_logs (
   error_message TEXT NOT NULL,
   source TEXT,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  severity TEXT -- reserved; severity is currently computed on the fly, not stored
+  severity TEXT,
+  pgcode TEXT   -- the SQLSTATE; added automatically on startup if missing
 );
 ```
 
@@ -156,10 +157,13 @@ Create a `.env` file in the project root. It is gitignored.
 
 ```bash
 OPENAI_API_KEY=sk-your-key-here
+OPENAI_CHAT_MODEL=gpt-4o-mini   # optional; this is the default
 SLACK_WEBHOOK=https://hooks.slack.com/services/xxx/yyy/zzz
 DATABASE_URL=postgresql+psycopg2://user:pass@localhost:5432/self_healing_app
-CHATBOT_URL=http://127.0.0.1:5000/chat
+CHATBOT_URL=http://127.0.0.1:5001/chat
 ```
+
+Optional: `CORS_ORIGINS=https://a.example,https://b.example` lets those sites call the API. By default no cross-origin access is allowed, since the dashboard and chatbot are served by the app itself.
 
 `CHATBOT_URL` is the link placed in each Slack alert. Change it if you run the app somewhere other than your own machine.
 
@@ -172,35 +176,51 @@ python3 db_app.py
 
 ### 4. Open it
 
-- Dashboard: `http://127.0.0.1:5000/`
-- Chatbot: `http://127.0.0.1:5000/chat`
+- Dashboard: `http://127.0.0.1:5001/`
+- Chatbot: `http://127.0.0.1:5001/chat`
 
-On macOS, use `127.0.0.1` rather than `localhost`. The AirPlay Receiver service listens on port 5000 and answers `localhost` requests with a 403.
+The app runs on port 5001 (set `PORT` in `.env` to change it). It avoids 5000 because macOS's AirPlay Receiver listens there and answers with a 403, which looks like the app is broken.
 
 ### 5. Trigger an error
 
 - **Duplicate key:** add an employee, then add another with the same email.
 - **Lock timeout:** in `psql`, run `BEGIN; LOCK TABLE employee IN ACCESS EXCLUSIVE MODE;` and leave the transaction open. Then add an employee from the dashboard. After 5 seconds the insert times out and an alert is posted. Run `ROLLBACK;` to release the lock.
 
+## Tests
+
+```bash
+python3 -m pytest                      # unit tests only; the integration tests are skipped
+
+createdb self_healing_test             # a throwaway database: its tables are emptied on every test
+TEST_DATABASE_URL=postgresql://localhost/self_healing_test python3 -m pytest
+```
+
+The integration tests cover the employee endpoints, duplicate and lock errors, 40 simultaneous requests (a regression test for lost writes), the SQL box's restrictions, and index lookup. OpenAI and Slack are never called.
+
 ## Project layout
 
 | Path | Purpose |
 |---|---|
-| `db_app.py` | The whole application: routes, error classification, RAG pipeline, Slack alerts |
+| `db_app.py` | The application: routes, connection pool, RAG pipeline, background alerts |
+| `error_utils.py` | Error classification, masking of personal data, Slack formatting (no I/O) |
+| `sql_guard.py` | Validation for the chatbot's read-only SQL box |
+| `tests/` | Unit tests, plus integration tests that run when `TEST_DATABASE_URL` is set (see [Tests](#tests)) |
 | `templates/` | Dashboard (`index.html`) and chatbot (`chat.html`) |
 | `static/styles.css` | Styling |
-| `error_vectordb.py`, `empty_vectordb.py`, `llm.py` | Standalone helper scripts from development (adding one error to the index, rebuilding the index from `error_logs`, and a retrieval test) |
+| `error_vectordb.py`, `empty_vectordb.py`, `llm.py` | Standalone helper scripts: add one error to the index, rebuild the whole index from `error_logs` (`python3 empty_vectordb.py`, worth running once after upgrading), and a retrieval test |
 | `faiss_index/` | The vector index on disk, created at runtime and gitignored |
 
 ## Known limitations
 
 - Not deployed anywhere. It runs locally and doesn't handle live traffic.
-- The app uses one shared database connection and has no connection pool. It is reset between requests, but it would not hold up under concurrent load.
-- The chatbot's SQL box accepts SELECT statements only, but this is a keyword check and not a real SQL parser.
-- Error messages are sent to OpenAI as written. If they contain personal data such as email addresses, that data leaves the system, and nothing scrubs it first.
+- The app uses a pool of 10 database connections, one per request, and runs on Flask's development server. Beyond that many simultaneous requests, further ones wait up to 10 seconds for a free connection.
+- The chatbot's SQL box is restricted in three layers: a validator that allows a single `SELECT` or `WITH` and blocks dangerous functions, a read-only transaction, and a 5 second timeout. The validator is a word-level check, not a full SQL parser. For anything beyond local use, connect the app as a database role that only has `SELECT` privileges.
+- Email addresses and quoted values are masked before an error is sent to OpenAI or stored in the index. Other personal data, such as a name that appears unquoted in an error message, is not detected. The Slack alert shows the original error.
 - The LLM's answer is not checked before it goes to Slack. A confident but wrong fix is possible, which is why nothing is applied automatically.
-- A Slack failure is not retried, and repeated identical errors are not grouped together.
-- Only the add-employee path is wired into error handling, and of the seven categories only duplicate-data and lock errors have been tested end to end.
+- A Slack post is retried once, but repeated identical errors are not grouped together, so a failure that repeats 100 times sends 100 alerts.
+- The add-employee and list-employees paths are wired into error handling. Of the seven categories, duplicate-data, lock, and not-null constraint errors have been tested end to end.
+- The dashboard loads the 100 most recent errors. Its filters and its "High Severity" and "Auto-fixable" counts cover those, not the whole table.
+- The chatbot keeps no history on the server. The browser sends the last few turns with each question.
 - `auto_fixable` is a label shown in the alert. No code acts on it yet.
 
 ## Future scope
@@ -214,9 +234,9 @@ On macOS, use `127.0.0.1` rather than `localhost`. The AirPlay Receiver service 
 - **More SQLSTATE codes** in the category table, such as a missing table or column.
 
 **Reliability**
-- Connection pooling, and moving the LLM and Slack steps to a background task so requests don't wait several seconds.
-- Slack retries and de-duplication of repeated alerts.
-- Scrubbing personal data from error messages before they reach the LLM.
+- A production server (gunicorn) and a durable job queue for alerts, so a restart can't drop one in flight.
+- De-duplication of repeated alerts, such as "seen 14 times in the last hour".
+- Broader detection of personal data (names, phone numbers) before it reaches the LLM.
 - A real SQL parser for the chatbot's query box.
 
 **Operations**

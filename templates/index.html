@@ -25,11 +25,11 @@
           <div class="stat-value" id="stat-errors">–</div>
         </div>
         <div class="stat accent-err">
-          <div class="stat-label">High Severity</div>
+          <div class="stat-label">High Severity (recent)</div>
           <div class="stat-value" id="stat-high">–</div>
         </div>
         <div class="stat accent-ok">
-          <div class="stat-label">Auto-fixable</div>
+          <div class="stat-label">Auto-fixable (recent)</div>
           <div class="stat-value" id="stat-autofix">–</div>
         </div>
       </div>
@@ -43,34 +43,70 @@
       <section class="card">
         <h2>Add Employee</h2>
         <p class="subtitle">New records are validated and error-checked in real time.</p>
-        <form id="add-form">
-          <div class="grid">
+        <form id="add-form" novalidate>
+          <div class="form-row">
             <label>
               Name
-              <input name="name" required />
+              <input name="name" required autocomplete="off" />
+              <small class="field-error" data-for="name"></small>
             </label>
             <label>
               Email
-              <input name="email" type="email" required />
+              <input name="email" type="email" required autocomplete="off" />
+              <small class="field-error" data-for="email"></small>
             </label>
             <label>
               Department
-              <input name="department" required />
+              <input name="department" autocomplete="off" />
+              <small class="field-error" data-for="department"></small>
             </label>
+            <button type="submit" id="submit-btn">Add employee</button>
           </div>
-          <button type="submit">Submit</button>
-          <span id="form-status"></span>
         </form>
       </section>
 
       <section class="card">
         <h2>Recent Errors &amp; Diagnostics</h2>
-        <p class="subtitle">Every failure is categorized, scored for severity, and checked for auto-fixability.</p>
+        <p class="subtitle">Every failure is categorized, scored for severity, and checked for auto-fixability. Click a row for details.</p>
+        <div class="filters" id="filters">
+          <label>Severity
+            <select id="f-severity">
+              <option value="">All</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option>
+            </select>
+          </label>
+          <label>Category
+            <select id="f-category"><option value="">All</option></select>
+          </label>
+          <label class="check"><input type="checkbox" id="f-repeated" /> Repeated only</label>
+          <span class="filter-count" id="filter-count"></span>
+          <button type="button" class="ghost" id="f-reset" hidden>Reset filters</button>
+        </div>
         <div id="errors"></div>
+        <p class="subtitle" id="live-status"></p>
       </section>
+
+      <dialog id="error-dialog" class="error-dialog">
+        <div class="dialog-head">
+          <h2 id="dlg-title">Error</h2>
+          <button type="button" class="ghost" id="dlg-close" aria-label="Close">✕</button>
+        </div>
+        <div id="dlg-body"></div>
+      </dialog>
     </main>
 
+    <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+
     <script>
+      const ERROR_LIMIT = 100;
+
+      // ---------- small helpers
+      function el(tag, text, className) {
+        const e = document.createElement(tag);
+        if (text !== undefined) e.textContent = text;
+        if (className) e.className = className;
+        return e;
+      }
+
       function buildRow(cells) {
         const tr = document.createElement('tr');
         cells.forEach(text => {
@@ -81,34 +117,26 @@
         return tr;
       }
 
-      async function fetchEmployees() {
-        const res = await fetch('/api/employees');
-        const data = await res.json();
-        document.getElementById('stat-employees').textContent = Array.isArray(data) ? data.length : '0';
-        const container = document.getElementById('employees');
-        container.innerHTML = '';
-        if (!Array.isArray(data) || data.length === 0) {
-          const p = document.createElement('p');
-          p.textContent = 'No records yet.';
-          container.appendChild(p);
-          return;
-        }
-        const table = document.createElement('table');
-        const thead = document.createElement('thead');
-        thead.appendChild(buildRow(['ID', 'Name', 'Email', 'Department']));
-        thead.querySelectorAll('td').forEach(td => {
-          const th = document.createElement('th');
-          th.textContent = td.textContent;
-          td.replaceWith(th);
-        });
-        table.appendChild(thead);
-        const tbody = document.createElement('tbody');
-        data.forEach(r => tbody.appendChild(buildRow([r.id, r.name, r.email, r.department])));
-        table.appendChild(tbody);
-        const wrap = document.createElement('div');
-        wrap.className = 'table-scroll';
-        wrap.appendChild(table);
-        container.appendChild(wrap);
+      function headerRow(labels) {
+        const tr = document.createElement('tr');
+        labels.forEach(l => tr.appendChild(el('th', l)));
+        return tr;
+      }
+
+      function formatTime(iso) {
+        if (!iso) return '';
+        const d = new Date(iso);
+        return isNaN(d) ? iso : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      }
+
+      function timeAgo(iso) {
+        const d = new Date(iso);
+        if (!iso || isNaN(d)) return iso || '';
+        const secs = Math.max(0, Math.round((Date.now() - d) / 1000));
+        if (secs < 45) return 'just now';
+        if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
+        if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
+        return formatTime(iso);
       }
 
       function severityBadge(severity) {
@@ -118,86 +146,293 @@
         return span;
       }
 
-      async function fetchErrors() {
-        const container = document.getElementById('errors');
-        container.innerHTML = '';
-        let data;
+      // ---------- toasts
+      function showToast(message, kind = 'info', action) {
+        const box = document.getElementById('toasts');
+        const t = el('div', undefined, `toast toast-${kind}`);
+        t.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+        t.appendChild(el('span', message, 'toast-text'));
+        if (action) {
+          const b = el('button', action.label, 'toast-action');
+          b.type = 'button';
+          b.addEventListener('click', () => { action.onClick(); t.remove(); });
+          t.appendChild(b);
+        }
+        const close = el('button', '✕', 'toast-close');
+        close.type = 'button'; close.setAttribute('aria-label', 'Dismiss');
+        close.addEventListener('click', () => t.remove());
+        t.appendChild(close);
+        box.appendChild(t);
+        while (box.children.length > 4) box.firstChild.remove();
+        setTimeout(() => t.remove(), kind === 'error' ? 9000 : 5000);
+      }
+
+      // ---------- employees
+      async function fetchEmployees() {
+        let res, data;
         try {
-          const res = await fetch('/api/errors');
-          data = await res.json();
+          res = await fetch('/api/employees');
+          data = await res.json().catch(() => ({}));
         } catch (e) {
-          const p = document.createElement('p');
-          p.textContent = `Failed to load errors: ${e}`;
-          container.appendChild(p);
+          data = { error: String(e) }; res = { ok: false, status: 0 };
+        }
+        const container = document.getElementById('employees');
+        container.textContent = '';
+        if (!res.ok || !Array.isArray(data)) {   // don't show "No records yet" when the load actually failed
+          document.getElementById('stat-employees').textContent = '–';
+          container.appendChild(el('p', `Couldn't load employees: ${data.error || res.status}. The failure was logged below.`));
           return;
         }
-        const errors = data.errors || [];
-        document.getElementById('stat-errors').textContent = data.total ?? errors.length;
-        document.getElementById('stat-high').textContent = data.high_severity_recent ?? '0';
-        document.getElementById('stat-autofix').textContent = data.auto_fixable_recent ?? '0';
-
-        if (errors.length === 0) {
-          const p = document.createElement('p');
-          p.textContent = 'No errors logged yet.';
-          container.appendChild(p);
+        document.getElementById('stat-employees').textContent = data.length;
+        if (data.length === 0) {
+          container.appendChild(el('p', 'No records yet. Add the first employee below.', 'empty'));
           return;
         }
         const table = document.createElement('table');
         const thead = document.createElement('thead');
-        thead.appendChild(buildRow(['ID', 'Category', 'Severity', 'Auto-fixable', 'Source', 'Message', 'Time']));
-        thead.querySelectorAll('td').forEach(td => {
-          const th = document.createElement('th');
-          th.textContent = td.textContent;
-          td.replaceWith(th);
-        });
+        thead.appendChild(headerRow(['ID', 'Name', 'Email', 'Department']));
         table.appendChild(thead);
         const tbody = document.createElement('tbody');
-        errors.forEach(err => {
-          const message = err.error_message || '';
-          const truncated = message.length > 90 ? message.slice(0, 90) + '…' : message;
-          const tr = buildRow([err.id, err.category, null, err.auto_fixable ? 'Yes' : 'No', err.source, truncated, err.created_at]);
-          tr.children[2].appendChild(severityBadge(err.severity));
-          tr.children[5].title = message;
-          tbody.appendChild(tr);
-        });
+        data.forEach(r => tbody.appendChild(buildRow([r.id, r.name, r.email, r.department])));
         table.appendChild(tbody);
-        const wrap = document.createElement('div');
-        wrap.className = 'table-scroll';
+        const wrap = el('div', undefined, 'table-scroll');
         wrap.appendChild(table);
         container.appendChild(wrap);
       }
 
+      // ---------- errors: fetch, filter, render
+      let allErrors = [];
+      let seenIds = null;                 // null until the first load, so existing errors aren't announced as new
+      let quietNextRefresh = false;       // the user just caused this error; the form toast already told them
+      const filters = { severity: '', category: '', repeated: false };
+      try { Object.assign(filters, JSON.parse(sessionStorage.getItem('error-filters') || '{}')); } catch (e) {}
+
+      function saveFilters() { try { sessionStorage.setItem('error-filters', JSON.stringify(filters)); } catch (e) {} }
+
+      function syncFilterControls() {
+        const sel = document.getElementById('f-category');
+        const cats = [...new Set(allErrors.map(e => e.category))].sort();
+        if (filters.category && !cats.includes(filters.category)) cats.push(filters.category);
+        const current = [...sel.options].slice(1).map(o => o.value);
+        if (current.join() !== cats.join()) {
+          sel.length = 1;
+          cats.forEach(c => sel.add(new Option(c.replace(/_/g, ' ').toLowerCase().replace(/^./, m => m.toUpperCase()), c)));
+        }
+        sel.value = filters.category;
+        document.getElementById('f-severity').value = filters.severity;
+        document.getElementById('f-repeated').checked = filters.repeated;
+      }
+
+      function visibleErrors() {
+        return allErrors.filter(e =>
+          (!filters.severity || e.severity === filters.severity) &&
+          (!filters.category || e.category === filters.category) &&
+          (!filters.repeated || e.occurrences > 1));
+      }
+
+      function renderErrors(newIds = new Set()) {
+        const container = document.getElementById('errors');
+        container.textContent = '';
+        syncFilterControls();
+        const active = filters.severity || filters.category || filters.repeated;
+        document.getElementById('f-reset').hidden = !active;
+        const rows = visibleErrors();
+        document.getElementById('filter-count').textContent =
+          allErrors.length ? `Showing ${rows.length} of ${allErrors.length} recent errors` : '';
+
+        if (allErrors.length === 0) {
+          container.appendChild(el('p', 'No errors logged yet. Everything is healthy.', 'empty'));
+          return;
+        }
+        if (rows.length === 0) {
+          container.appendChild(el('p', 'No errors match these filters.', 'empty'));
+          return;
+        }
+        const table = document.createElement('table');
+        table.className = 'errors-table';
+        const thead = document.createElement('thead');
+        thead.appendChild(headerRow(['ID', 'Category', 'Severity', 'Seen', 'Auto-fix', 'Source', 'Message', 'When']));
+        table.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        rows.forEach(err => {
+          const message = (err.error_message || '').replace(/\s+/g, ' ').trim();
+          const tr = buildRow([err.id, err.category.replace(/_/g, ' '), null, `${err.occurrences}×`,
+                               err.auto_fixable ? 'Yes' : 'No', err.source, message, timeAgo(err.created_at)]);
+          tr.children[2].appendChild(severityBadge(err.severity));
+          tr.children[3].className = err.occurrences > 1 ? 'seen-repeat' : '';
+          tr.children[6].className = 'msg-cell';
+          tr.children[6].title = err.error_message;
+          tr.children[7].title = formatTime(err.created_at);
+          tr.className = 'clickable' + (newIds.has(err.id) ? ' row-new' : '');
+          tr.tabIndex = 0;
+          tr.addEventListener('click', () => openError(err.id));
+          tr.addEventListener('keydown', ev => { if (ev.key === 'Enter') openError(err.id); });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        const wrap = el('div', undefined, 'table-scroll');
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+      }
+
+      async function fetchErrors() {
+        let data;
+        try {
+          const res = await fetch(`/api/errors?limit=${ERROR_LIMIT}`);
+          data = await res.json();
+          if (!res.ok) throw new Error(data.error || res.status);
+        } catch (e) {
+          document.getElementById('errors').textContent = `Failed to load errors: ${e.message || e}`;
+          return;
+        }
+        allErrors = data.errors || [];
+        document.getElementById('stat-errors').textContent = data.total ?? allErrors.length;
+        document.getElementById('stat-high').textContent = data.high_severity_recent ?? '0';
+        document.getElementById('stat-autofix').textContent = data.auto_fixable_recent ?? '0';
+
+        const newOnes = seenIds === null ? [] : allErrors.filter(e => !seenIds.has(e.id));
+        seenIds = new Set(allErrors.map(e => e.id));
+        renderErrors(new Set(newOnes.map(e => e.id)));
+
+        if (newOnes.length && !quietNextRefresh) {
+          const first = newOnes[0];
+          const text = newOnes.length === 1
+            ? `New ${first.severity.toLowerCase()} error: ${first.category.replace(/_/g, ' ').toLowerCase()}`
+            : `${newOnes.length} new errors`;
+          showToast(text, 'warn', { label: 'View', onClick: () => openError(first.id) });
+        }
+        quietNextRefresh = false;
+      }
+
+      document.getElementById('f-severity').addEventListener('change', ev => { filters.severity = ev.target.value; saveFilters(); renderErrors(); });
+      document.getElementById('f-category').addEventListener('change', ev => { filters.category = ev.target.value; saveFilters(); renderErrors(); });
+      document.getElementById('f-repeated').addEventListener('change', ev => { filters.repeated = ev.target.checked; saveFilters(); renderErrors(); });
+      document.getElementById('f-reset').addEventListener('click', () => {
+        Object.assign(filters, { severity: '', category: '', repeated: false }); saveFilters(); renderErrors();
+      });
+
+      async function openError(id) {
+        const dlg = document.getElementById('error-dialog');
+        const body = document.getElementById('dlg-body');
+        document.getElementById('dlg-title').textContent = `Error #${id}`;
+        body.textContent = 'Loading…';
+        if (!dlg.open) dlg.showModal();
+        history.replaceState(null, '', `?error=${id}`);
+        let d;
+        try {
+          const res = await fetch(`/api/errors/${id}`);
+          d = await res.json();
+          if (!res.ok) throw new Error(d.error || res.status);
+        } catch (e) {
+          body.textContent = `Couldn't load this error: ${e.message || e}`;
+          return;
+        }
+        body.textContent = '';
+        const head = el('div', undefined, 'dlg-badges');
+        head.appendChild(severityBadge(d.severity));
+        head.appendChild(el('span', d.category.replace(/_/g, ' '), 'dlg-category'));
+        body.appendChild(head);
+
+        const facts = el('dl', undefined, 'dlg-facts');
+        [['Source', d.source], ['Error code', d.error_code], ['SQLSTATE', d.pgcode || '—'],
+         ['Auto-fixable', d.auto_fixable ? 'Yes' : 'No'],
+         ['Seen', `${d.occurrences}× (first ${formatTime(d.first_seen)}, last ${formatTime(d.last_seen)})`]]
+          .forEach(([k, v]) => { facts.appendChild(el('dt', k)); facts.appendChild(el('dd', v)); });
+        body.appendChild(facts);
+
+        body.appendChild(el('h3', 'What happened'));
+        body.appendChild(el('pre', d.error_message, 'dlg-message'));
+
+        body.appendChild(el('h3', 'Similar past errors'));
+        if (!d.similar.length) {
+          body.appendChild(el('p', d.occurrences > 1 ? 'No other similar errors on record.' : 'None found. This looks new.', 'subtitle'));
+        } else {
+          const ul = el('ul', undefined, 'dlg-similar');
+          d.similar.forEach(s => {
+            const li = el('li');
+            const a = el('a', s.summary);
+            a.href = `?error=${s.id}`;
+            a.addEventListener('click', ev => { ev.preventDefault(); openError(s.id); });
+            li.appendChild(a);
+            li.appendChild(el('span', ` · seen ${s.occurrences}×, last ${formatTime(s.last_seen)}`, 'subtitle'));
+            ul.appendChild(li);
+          });
+          body.appendChild(ul);
+        }
+
+        const ask = el('a', '💬 Ask the chatbot about this error', 'button-link');
+        ask.href = `/chat?error=${d.id}`;
+        body.appendChild(ask);
+      }
+
+
+      // ---------- add employee
+      const form = document.getElementById('add-form');
+
+      function setFieldErrors(fields = {}) {
+        form.querySelectorAll('.field-error').forEach(s => {
+          const msg = fields[s.dataset.for];
+          s.textContent = msg ? `${s.dataset.for[0].toUpperCase()}${s.dataset.for.slice(1)} ${msg}` : '';
+          form.elements[s.dataset.for].classList.toggle('invalid', Boolean(msg));
+        });
+      }
+      form.addEventListener('input', () => setFieldErrors());
+
       async function addEmployee(ev) {
         ev.preventDefault();
-        const fd = new FormData(ev.target);
-        const payload = Object.fromEntries(fd.entries());
-        const statusEl = document.getElementById('form-status');
-        statusEl.textContent = 'Submitting…';
+        setFieldErrors();
+        const payload = Object.fromEntries(new FormData(form).entries());
+        const btn = document.getElementById('submit-btn');
+        btn.disabled = true; btn.textContent = 'Adding…';
         try {
           const res = await fetch('/api/employees', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
           });
+          const body = await res.json().catch(() => ({}));
           if (res.status === 201) {
-            statusEl.textContent = 'Added';
-            ev.target.reset();
-            fetchEmployees();
+            showToast(`Added ${payload.name}`, 'success');
+            form.reset();
+            form.elements.name.focus();
+            refresh();
+          } else if (res.status === 400 && body.fields) {   // the user's input was wrong: not a system error
+            setFieldErrors(body.fields);
+            showToast('Please fix the highlighted fields.', 'warn');
           } else {
-            const body = await res.json().catch(() => ({}));
-            const category = body.category ? ` (${body.category})` : '';
-            const severity = body.severity ? ` [${body.severity}]` : '';
-            statusEl.textContent = `${body.error || 'Failed'}${category}${severity}`;
-            fetchErrors();
+            const detail = [body.category && body.category.replace(/_/g, ' ').toLowerCase(), body.severity && `${body.severity.toLowerCase()} severity`]
+              .filter(Boolean).join(', ');
+            showToast(`${body.error || 'Something went wrong'}${detail ? ` (${detail})` : ''}`, 'error');
+            quietNextRefresh = true;     // this toast already covers the error that just appeared
+            refresh();
           }
         } catch (e) {
-          statusEl.textContent = `${e}`;
+          showToast(`Couldn't reach the server: ${e}`, 'error');
+        } finally {
+          btn.disabled = false; btn.textContent = 'Add employee';
         }
       }
 
-      document.getElementById('add-form').addEventListener('submit', addEmployee);
-      fetchEmployees();
-      fetchErrors();
+      // ---------- live refresh
+      let lastRefresh = Date.now();
+      async function refresh() {
+        await Promise.all([fetchEmployees(), fetchErrors()]);
+        lastRefresh = Date.now();
+      }
+      setInterval(() => { if (!document.hidden) refresh(); }, 10000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - lastRefresh > 10000) refresh(); });
+      setInterval(() => {
+        const secs = Math.round((Date.now() - lastRefresh) / 1000);
+        document.getElementById('live-status').textContent = `Live: updated ${secs < 5 ? 'just now' : secs + 's ago'}, refreshes every 10s.`;
+      }, 1000);
+
+      form.addEventListener('submit', addEmployee);
+      document.getElementById('dlg-close').addEventListener('click', () => document.getElementById('error-dialog').close());
+      document.getElementById('error-dialog').addEventListener('close', () => history.replaceState(null, '', location.pathname));
+
+      refresh();
+      const linked = new URLSearchParams(location.search).get('error');
+      if (linked && /^\d+$/.test(linked)) openError(Number(linked));   // opened from a Slack link
     </script>
   </body>
 </html>
