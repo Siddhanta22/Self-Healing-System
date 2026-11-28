@@ -135,7 +135,7 @@ Keep it specific to this error and short enough to read in a Slack message."""
 
 def get_category_specific_prompt(category: str, error_msg: str) -> str:
     persona, focus = CATEGORY_FOCUS.get(category, CATEGORY_FOCUS["UNKNOWN"])
-    return (f"You are {persona}. A production error just happened:\n{error_msg}\n\n"
+    return (f"You are {persona}. A production error just happened in an app backed by PostgreSQL:\n{error_msg}\n\n"
             f"Focus on {focus}.\n\n{ALERT_FORMAT}")
 
 
@@ -185,6 +185,10 @@ def init_schema():
             cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS alert_id INTEGER;")
             # The alert's title (the AI's, or the rule-based fallback), reused for "Similar" links
             cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS title TEXT;")
+            # The Details popup's AI explanation, written on the first click and reused after
+            cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS explanation TEXT;")
+            # The alert's own AI analysis, in full: Details shows the steps the alert left out
+            cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS analysis TEXT;")
             cur.execute("""CREATE TABLE IF NOT EXISTS resolutions (
                                id SERIAL PRIMARY KEY,
                                alert_error_id INTEGER NOT NULL,   -- the error whose alert was resolved
@@ -251,6 +255,9 @@ def resolve_alert(error_id: int, user_id: str, user_name: str, note: str) -> boo
         resolution_id = cur.fetchone()[0]
         cur.execute("UPDATE error_logs SET resolution_id = %s WHERE (id = %s OR alert_id = %s) AND resolution_id IS NULL "
                     "AND NOT recovered;", (resolution_id, error_id, error_id))
+        # Saved explanations of this error predate the fix: the next Details click rewrites them with it
+        if row[0]:
+            cur.execute("UPDATE error_logs SET explanation = NULL WHERE fingerprint = %s;", (row[0],))
         conn.commit()
     # A recurrence after this must not hide under the resolved alert: it gets a fresh one
     if row[0]:
@@ -263,35 +270,44 @@ def error_status(row) -> str:
 
 _TITLE_TEXT_RE = re.compile(r"^\S+ \*(.*)\* · \w+$")
 
-def save_alert_title(error_id: int, alert_text: str):
-    """Keep the alert's title (from "🟠 *Title* · Medium") for "Similar" links and the dashboard."""
+def save_alert_summary(error_id: int, alert_text: str, analysis: str = None):
+    """Keep the alert's title (from "🟠 *Title* · Medium") for "Similar" links and the dashboard,
+    and the AI's full analysis for the Details popup."""
     m = _TITLE_TEXT_RE.match(alert_text)
-    if not m:
-        return
-    title = m.group(1).replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    title = m.group(1).replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&") if m else None
     try:
         with pooled_conn() as conn, conn.cursor() as cur:
-            cur.execute("UPDATE error_logs SET title = %s WHERE id = %s;", (title, error_id))
+            cur.execute("UPDATE error_logs SET title = COALESCE(%s, title), analysis = %s WHERE id = %s;",
+                        (title, analysis, error_id))
             conn.commit()
     except Exception as e:
         print("Could not save the alert title:", e)
 
 def error_details(error_id: int):
-    """Everything the Full error popup shows, or None if the error doesn't exist."""
+    """Everything the Details popup shows, or None if the error doesn't exist. Quick: no OpenAI."""
     with pooled_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         cur.execute("SELECT * FROM error_logs WHERE id = %s;", (error_id,))
         row = cur.fetchone()
         if not row:
             return None
-        seen = 1
+        count, recovered, first_seen = 1, 0, row['created_at']
         if row['fingerprint']:
-            cur.execute("SELECT count(*) FROM error_logs WHERE fingerprint = %s;", (row['fingerprint'],))
-            seen = cur.fetchone()[0]
+            cur.execute("SELECT count(*), count(*) FILTER (WHERE recovered), min(created_at) "
+                        "FROM error_logs WHERE fingerprint = %s;", (row['fingerprint'],))
+            count, recovered, first_seen = cur.fetchone()
     category, severity, auto_fixable = categorize_error(row['error_message'], row['error_code'], row['pgcode'])
+    try:
+        fixes = past_fixes([row['fingerprint']])
+    except Exception as e:                 # the popup still opens, just without past fixes
+        print("Could not load past fixes for Details:", e)
+        fixes = []
     return {"id": row['id'], "error_message": row['error_message'], "source": row['source'] or "unknown",
             "created_at": f"{row['created_at']:%b %d, %I:%M %p}", "category": category, "severity": severity,
             "error_code": row['error_code'] or "UNEXPECTED_EXCEPTION", "pgcode": row['pgcode'],
-            "attempts": row['attempts'], "auto_fixable": auto_fixable, "recovered": row['recovered'], "seen": seen}
+            "attempts": row['attempts'], "auto_fixable": auto_fixable, "recovered": row['recovered'],
+            "title": row['title'], "explanation": row['explanation'], "analysis": row['analysis'],
+            "history": history_text(count, f"{first_seen:%b %d, %I:%M %p}", recovered),
+            "fixed_before": [(f"{f['at']:%b %d}", f["by"], f["note"], f["url"]) for f in fixes]}
 
 def save_alert_permalink(error_id: int, permalink: str):
     with pooled_conn() as conn, conn.cursor() as cur:
@@ -494,6 +510,58 @@ def fixes_context(fp, similar_texts) -> tuple:
         lines += [f"- for \"{by_fp[f['fingerprint']].splitlines()[0][:150]}\": {normalize_error(f['note'])}" for f in similar]
     return same, "\n".join(lines)
 
+# The Details popup's explanation: longer than the alert, written only when someone clicks Details.
+DETAILS_FORMAT = """Write a detailed explanation of this error for the engineer fixing it, in Markdown,
+under exactly these four headings and nothing before them:
+## What happened
+## Why it happens
+## How to fix it
+## How to stop it happening again
+Under "How to fix it", give numbered steps, with SQL or code where it helps, written against the schema below.
+If past fixes are listed in the context, build on them. Keep it under 350 words."""
+
+_explain_locks = {}                 # error id -> lock, so two clicks at once make one OpenAI call
+_explain_locks_guard = threading.Lock()
+
+def explain_error(error_id: int) -> str:
+    """The Details popup's explanation as Markdown: saved after the first time, so OpenAI is asked
+    once per error (again after a resolve, so it can use the new fix). It builds on the alert's
+    own analysis. Like everything sent to OpenAI, the error and past fix notes are masked."""
+    with _explain_locks_guard:
+        lock = _explain_locks.setdefault(error_id, threading.Lock())
+    with lock:
+        return _write_explanation(error_id)
+
+def _write_explanation(error_id: int) -> str:
+    with pooled_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+        cur.execute("SELECT * FROM error_logs WHERE id = %s;", (error_id,))
+        row = cur.fetchone()
+        if not row:
+            raise LookupError(f"error #{error_id} not found")
+        if row['explanation']:
+            return row['explanation']
+        schema = get_schema_summary(cur)
+    category, severity, auto_fixable = categorize_error(row['error_message'], row['error_code'], row['pgcode'])
+    persona, focus = CATEGORY_FOCUS.get(category, CATEGORY_FOCUS["UNKNOWN"])
+    tried = (f"The app tried {row['attempts']} times, " + ("and a retry worked." if row['recovered'] else "and every try failed.")
+             if row['attempts'] > 1 else "It was not retried." if not auto_fixable else "")
+    alert = (f"The alert already gave this short analysis; keep its fix steps and expand on them:\n{row['analysis']}\n"
+             if row['analysis'] else "")
+    prompt = (f"You are {persona}. A production error happened in {row['source'] or 'unknown'}, in an app backed by PostgreSQL "
+              f"({category}, severity {severity}):\n{normalize_error(row['error_message'])}\n{tried}\n{alert}"
+              f"Values are masked as <email> or '<value>'. Database schema: {schema}\n"
+              f"Focus on {focus}.\n\n{DETAILS_FORMAT}")
+    try:
+        _, fix_text = fixes_context(row['fingerprint'], [])
+    except Exception as e:
+        print("Could not load past fixes for an explanation:", e)
+        fix_text = ""
+    explanation = generate_answer(prompt, fix_text)
+    with pooled_conn() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE error_logs SET explanation = %s WHERE id = %s;", (explanation, error_id))
+        conn.commit()
+    return explanation
+
 def _analyze_and_alert(category, severity, auto_fixable, error_code, source, error_msg,
                        error_id=None, fp=None, held_back=0, attempts=1):
     try:
@@ -533,7 +601,7 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
                      dashboard_link=f"{APP_URL}/?error={error_id}" if error_id else f"{APP_URL}/")
         payload = build_slack_payload(**alert, interactive=True)
         if error_id:
-            save_alert_title(error_id, payload["text"])
+            save_alert_summary(error_id, payload["text"], analysis)
         post = send_slack_message(payload, build_slack_payload(**alert, interactive=False))
         if post and post["via"] == "bot" and error_id:
             # Link the thread first: a reply can arrive within a second of the alert appearing.
@@ -976,7 +1044,7 @@ def start_slack_bot():
     try:
         import slack_bot
         slack_bot.start(SLACK_BOT_TOKEN, SLACK_APP_TOKEN, answer_bot_question, find_alert_error, resolve_alert,
-                        error_details)
+                        error_details, explain_error)
     except Exception as e:
         print("⚠️  Could not connect @SelfHeal to Slack:", e)
 

@@ -1,7 +1,7 @@
 import pytest
 from psycopg2 import errorcodes
 from error_utils import (build_recovered_payload, mark_resolved, parse_analysis, fallback_title, short_error,
-                         full_error_view, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint, history_text)
+                         details_view, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint, history_text)
 
 
 @pytest.mark.parametrize("pgcode,expected", [
@@ -168,8 +168,27 @@ class TestAlert:
         assert alert(analysis=None)["text"] == "🟠 *Lock contention in add_employee* · Medium"       # AI unavailable
 
     def test_cause_and_fix_come_first(self):
-        first = alert()["attachments"][0]["blocks"][0]["text"]["text"]
-        assert first.startswith("*Cause*") and "*Check*" in first and "• Keep long-running" in first and "```" in first
+        blocks = alert()["attachments"][0]["blocks"]
+        assert blocks[0]["text"]["text"].startswith("*Cause*") and "*Check*" in blocks[0]["text"]["text"]
+        assert blocks[1]["text"]["text"].startswith("*Fix*\n• Keep long-running")
+
+    def test_the_alert_keeps_two_fix_steps_and_leaves_the_rest_to_details(self):
+        reply = "Cause: c\nFix:\n- one\n- two\n- three\nCode:\n```\nSELECT 1;\n```"
+        text = blocks_text(alert(analysis=reply))
+        assert "• one" in text and "• two" in text and "three" not in text and "SELECT 1" not in text
+        assert "More steps and an example in *Details*" in text
+        assert "Details" not in blocks_text(alert(analysis="Cause: c\nFix:\n- one\n- two")).replace("'Details'", "")
+
+    def test_the_details_hint_names_only_what_was_left_out(self):
+        steps3 = blocks_text(alert(analysis="Cause: c\nFix:\n- one\n- two\n- three"))
+        code_only = blocks_text(alert(analysis="Cause: c\nFix:\n- one\nCode:\n```\nSELECT 1;\n```"))
+        assert "_More steps in *Details*._" in steps3 and "_An example in *Details*._" in code_only
+
+    def test_the_webhook_alert_keeps_everything(self):
+        """It has no Details button, so nothing may be moved there."""
+        reply = "Cause: c\nFix:\n- one\n- two\n- three\nCode:\n```\nSELECT 1;\n```"
+        text = blocks_text(alert(analysis=reply, interactive=False))
+        assert "• three" in text and "SELECT 1" in text and "Details" not in text
 
     def test_unformatted_analysis_is_shown_as_is(self):
         first = alert(analysis="**Something** odd")["attachments"][0]["blocks"][0]["text"]["text"]
@@ -177,7 +196,7 @@ class TestAlert:
 
     def test_short_error_is_escaped_and_says_when_cut(self):
         text = blocks_text(alert(error_msg="bad <thing>\nCONTEXT: long"))
-        assert "bad &lt;thing&gt;" in text and "Full error" in text
+        assert "bad &lt;thing&gt;" in text and "Click *Details* to see all of it" in text
         assert "dashboard" in blocks_text(alert(error_msg="a\nCONTEXT: b", interactive=False)).lower()
 
     def test_evidence_leads_with_still_failing(self):
@@ -209,14 +228,14 @@ class TestAlert:
         blocks = alert()["attachments"][0]["blocks"]
         buttons = [e for b in blocks if b["type"] == "actions" for e in b["elements"]]
         assert [(e.get("action_id"), e["text"]["text"]) for e in buttons] == [
-            ("resolve", "Resolve"), ("full_error", "Full error"), ("open_dashboard", "Dashboard")]
+            ("resolve", "Resolve"), ("details", "Details"), ("open_dashboard", "Dashboard")]
         assert all(e["value"] == "42" for e in buttons[:2])
         assert blocks[-1]["elements"][0]["text"] == "#42 · Lock contention · Reply in this thread to ask the bot anything"
 
     def test_webhook_version_has_no_bot_parts(self):
         p = alert(interactive=False)
         text = blocks_text(p)
-        assert "resolve" not in text and "full_error" not in text and "Reply in this thread" not in text
+        assert "resolve" not in text and "'details'" not in text and "Reply in this thread" not in text
         assert "open_dashboard" in text and "#42 · Lock contention" in text
 
     def test_severity_colour_bar(self):
@@ -232,7 +251,7 @@ class TestResolvedAndRecovered:
         blocks = attachments[0]["blocks"]
         assert attachments[0]["color"] == "#2EB67D"
         assert blocks[0]["elements"][0]["text"] == "Resolved by <@U1> · “killed a &lt;long&gt; query”"
-        assert "*Cause*" in str(blocks) and "'resolve'" not in str(blocks) and "full_error" in str(blocks)
+        assert "*Cause*" in str(blocks) and "'resolve'" not in str(blocks) and "'details'" in str(blocks)
         assert p["attachments"][0]["color"] == "#F2711C"                        # input untouched
 
     def test_resolving_twice_keeps_one_line(self):
@@ -250,27 +269,93 @@ class TestResolvedAndRecovered:
         assert "actions" not in text and p["attachments"][0]["color"] == "#8A8F98"
 
 
-# --- The Full error popup -------------------------------------------------------------------------
+# --- The Details popup ----------------------------------------------------------------------------
 
-def test_full_error_popup_shows_everything():
-    view = full_error_view({"id": 57, "error_message": "null value <x>\nDETAIL: Failing row contains (57, null, p@x.com)",
-                            "source": "add_employee", "created_at": "Nov 28, 2:02 PM", "category": "CONSTRAINT_VIOLATION",
-                            "severity": "MEDIUM", "error_code": "NOT_NULL_VIOLATION", "pgcode": "23502",
-                            "attempts": 1, "auto_fixable": False, "recovered": False, "seen": 1})
+def details(**kw):
+    d = {"id": 57, "error_message": "null value <x>\nDETAIL: Failing row contains (57, null, p@x.com)",
+         "source": "add_employee", "created_at": "Nov 28, 2:02 PM", "category": "CONSTRAINT_VIOLATION",
+         "severity": "MEDIUM", "error_code": "NOT_NULL_VIOLATION", "pgcode": "23502", "attempts": 1,
+         "auto_fixable": False, "recovered": False, "title": "Missing name when adding",
+         "history": "Happened 3 times since Nov 28, 01:00 PM", "fixed_before": [], "explanation": None}
+    d.update(kw)
+    return d
+
+
+EXPLANATION = """## What happened
+The insert sent no name.
+
+## How to fix it
+1. Require a name in the form:
+```sql
+ALTER TABLE employee ALTER COLUMN name SET NOT NULL;
+```"""
+
+
+def section_texts(view):
+    return [b["text"]["text"] for b in view["blocks"] if b["type"] == "section"]
+
+
+def test_details_popup_while_the_explanation_is_being_written():
+    view = details_view(details())
     text = str(view)
     assert view["type"] == "modal" and view["title"]["text"] == "Error #57" and view["close"]["text"] == "Close"
+    assert section_texts(view)[0] == "*Missing name when adding*"
+    assert "Writing a detailed explanation" in text
     assert "p@x.com" in text and "null value &lt;x&gt;" in text                # the real error, escaped
     for part in ("add_employee", "Nov 28, 2:02 PM", "Constraint violation · Medium", "NOT_NULL_VIOLATION · PostgreSQL 23502",
-                 "not retried", "first time"):
+                 "not retried", "Happened 3 times since Nov 28, 01:00 PM"):
         assert part in text
 
 
-def test_full_error_popup_splits_a_very_long_error():
-    view = full_error_view({"id": 1, "error_message": "x" * 7000, "source": "s", "created_at": "t", "category": "UNKNOWN",
-                            "severity": "MEDIUM", "error_code": "E", "pgcode": None, "attempts": 1,
-                            "auto_fixable": False, "recovered": False, "seen": 3})
-    chunks = [b for b in view["blocks"] if b["type"] == "section" and b["text"]["text"].startswith("```")]
-    assert len(chunks) == 3 and all(len(b["text"]["text"]) <= 3000 for b in chunks)
+def test_details_popup_with_the_explanation_one_section_per_heading():
+    texts = section_texts(details_view(details(), EXPLANATION))
+    assert "*What happened*\nThe insert sent no name." in texts
+    fix = next(t for t in texts if t.startswith("*How to fix it*"))
+    assert "```\nALTER TABLE employee" in fix and fix.count("```") == 2      # the language tag is dropped
+    assert "Writing a detailed explanation" not in str(texts)
+
+
+def test_details_popup_order_explanation_history_then_full_error():
+    texts = section_texts(details_view(details(), EXPLANATION))
+    order = [next(i for i, t in enumerate(texts) if key in t)
+             for key in ("*What happened*", "*History*", "*Full error*", "*Where*")]
+    assert order == sorted(order)
+    assert "Reply in the alert's thread" in str(details_view(details(), EXPLANATION)["blocks"][-1])
+
+
+def test_details_popup_when_the_explanation_fails():
+    text = str(details_view(details(), failed=True))
+    assert "isn't available right now" in text and "Writing" not in text and "p@x.com" in text
+
+
+def test_details_popup_shows_the_alerts_full_fix_until_the_explanation_arrives():
+    """The alert left steps and code out, promising them in Details: they must be there even if the AI fails."""
+    for view in (details_view(details(analysis=AI_REPLY)), details_view(details(analysis=AI_REPLY), failed=True)):
+        text = str(view)
+        assert "Keep long-running transactions short" in text and "Retry the insert after the lock clears" in text
+        assert "pg_stat_activity WHERE wait_event_type" in text
+    assert "Retry the insert" not in str(details_view(details(analysis=AI_REPLY), EXPLANATION))
+
+
+def test_details_popup_lists_past_fixes():
+    text = str(details_view(details(fixed_before=[("Nov 21", "Ann", "made <name> required", "https://s/p1")])))
+    assert "✅ <https://s/p1|Fixed before> by Ann on Nov 21: “made &lt;name&gt; required”" in text
+
+
+def test_details_popup_without_a_title_uses_the_rules():
+    assert section_texts(details_view(details(title=None)))[0] == "*Constraint violation in add_employee*"
+
+
+def test_details_popup_keeps_every_block_under_slacks_limit():
+    long = "## What happened\n" + "w" * 5000 + "\n## How to fix it\n```\n" + "x" * 5000 + "\n```"
+    for text in section_texts(details_view(details(error_message="e" * 7000), long)):
+        assert len(text) <= 3000 and text.count("```") % 2 == 0
+
+
+def test_details_popup_splits_a_very_long_error():
+    view = details_view(details(error_message="x" * 7000))
+    chunks = [t for t in section_texts(view) if t.startswith("```")]
+    assert len(chunks) == 3 and all(len(t) <= 3000 for t in chunks)
 
 
 def test_an_empty_field_doesnt_make_the_same_error_look_different():
@@ -304,8 +389,10 @@ def test_a_wrapped_fix_step_stays_one_step():
 
 def test_a_long_analysis_fits_in_one_slack_block():
     reply = "Cause: " + "c" * 900 + "\nFix:\n" + "".join(f"- {'f' * 900}\n" for _ in range(3)) + "Code:\n```\n" + "x" * 1500 + "\n```"
-    first = alert(analysis=reply)["attachments"][0]["blocks"][0]["text"]["text"]
-    assert len(first) <= 3000 and first.count("```") % 2 == 0
+    for interactive in (True, False):
+        for b in alert(analysis=reply, interactive=interactive)["attachments"][0]["blocks"]:
+            text = b["text"]["text"] if b["type"] == "section" else ""
+            assert len(text) <= 3000 and text.count("```") % 2 == 0
 
 
 def test_any_severity_word_becomes_resolved():
@@ -313,8 +400,6 @@ def test_any_severity_word_becomes_resolved():
 
 
 def test_long_text_is_not_cut_inside_an_escaped_character():
-    view = full_error_view({"id": 1, "error_message": "x" * 2899 + "<" + "y" * 100, "source": "s", "created_at": "t",
-                            "category": "UNKNOWN", "severity": "MEDIUM", "error_code": "E", "pgcode": None,
-                            "attempts": 1, "auto_fixable": False, "recovered": False, "seen": 1})
+    view = details_view(details(error_message="x" * 2899 + "<" + "y" * 100))
     chunks = [b["text"]["text"] for b in view["blocks"] if b["type"] == "section" and b["text"]["text"].startswith("```")]
     assert "&lt;" in "".join(chunks) and not any(c.rstrip("`").endswith(("&", "&l", "&lt")) for c in chunks)

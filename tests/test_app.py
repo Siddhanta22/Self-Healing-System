@@ -608,6 +608,7 @@ def test_the_alert_uses_the_ai_title_and_stores_it(client, monkeypatch):
     assert seen["payload"]["text"] == "🟡 *Duplicate email in add_employee* · Low"
     assert "*Cause*" in str(seen["payload"]) and "ann@x.com" in str(seen["payload"])        # Slack shows the real value
     assert "Title:" in seen["prompt"] and "Cause:" in seen["prompt"]                          # the AI was asked for the format
+    assert "PostgreSQL" in seen["prompt"]                                   # or it suggests MySQL commands
     assert client.get("/api/errors/1").get_json()["title"] == "Duplicate email in add_employee"
 
 
@@ -626,8 +627,8 @@ def test_the_bot_and_webhook_versions_differ_only_in_bot_parts(client, monkeypat
     add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
     seen = analyze(monkeypatch, 1, DUP)
     bot, hook = str(seen["payload"]), str(seen["webhook_payload"])
-    assert "full_error" in bot and "'resolve'" in bot and "Reply in this thread" in bot
-    assert "full_error" not in hook and "'resolve'" not in hook and "Reply in this thread" not in hook
+    assert "'details'" in bot and "'resolve'" in bot and "Reply in this thread" in bot
+    assert "'details'" not in hook and "'resolve'" not in hook and "Reply in this thread" not in hook
     assert seen["payload"]["text"] == seen["webhook_payload"]["text"]
 
 
@@ -655,12 +656,66 @@ def test_similar_errors_link_to_their_thread_with_their_title(client, monkeypatc
     assert "Similar: <https://s/p1|#1 Missing name when adding>" in str(seen["payload"])
 
 
-def test_full_error_details_for_the_popup(client):
-    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com"); add(client, name="D", email="ann@x.com")
-    d = db_app.error_details(2)
-    assert d["id"] == 2 and "ann@x.com" in d["error_message"] and d["seen"] == 2 and d["pgcode"] == "23505"
+def test_details_for_the_popup(client, monkeypatch):
+    three_duplicates_two_alerts(client, monkeypatch)
+    db_app.resolve_alert(2, "U1", "sid", "added a check")
+    d = db_app.error_details(3)
+    assert d["id"] == 3 and "ann@x.com" in d["error_message"] and d["pgcode"] == "23505"
     assert d["category"] == "DUPLICATE_DATA" and d["auto_fixable"] is False and d["attempts"] == 1
+    assert d["history"].startswith("Happened 3 times since ") and d["explanation"] is None
+    assert [(who, note) for _, who, note, _ in d["fixed_before"]] == [("sid", "added a check")]
     assert db_app.error_details(99) is None
+
+
+def test_details_still_open_if_past_fixes_cannot_be_loaded(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    def broken(*a, **kw):
+        raise RuntimeError("relation resolutions does not exist")
+    monkeypatch.setattr(db_app, "past_fixes", broken)
+    assert db_app.error_details(1)["fixed_before"] == []
+
+
+def test_the_alerts_analysis_is_saved_and_the_explanation_builds_on_it(client, monkeypatch, prompt_seen):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    analyze(monkeypatch, 1, DUP, reply=AI_REPLY + "\n- Return a friendly 409 to the caller")
+    assert "Return a friendly 409" in db_app.error_details(1)["analysis"]
+    monkeypatch.setattr(db_app, "generate_answer", lambda q, c: prompt_seen.update(prompt=q, context=c) or "the answer")
+    db_app.explain_error(1)
+    assert "Return a friendly 409" in prompt_seen["prompt"]
+
+
+def test_resolving_refreshes_the_explanation_so_it_can_use_the_new_fix(client, monkeypatch, prompt_seen):
+    three_duplicates_two_alerts(client, monkeypatch)
+    monkeypatch.setattr(db_app, "generate_answer", lambda q, c: prompt_seen.update(prompt=q, context=c) or "the answer")
+    db_app.explain_error(1)
+    db_app.resolve_alert(2, "U1", "sid", "added an email check")
+    assert db_app.error_details(1)["explanation"] is None
+    db_app.explain_error(1)
+    assert "added an email check" in prompt_seen["context"]
+
+
+def test_details_history_counts_the_ones_that_fixed_themselves(client):
+    msg = "Table lock detected while inserting employee: canceling statement due to lock timeout"
+    with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
+        for recovered in (True, False):
+            cur.execute("INSERT INTO error_logs (error_code, error_message, source, fingerprint, recovered, attempts) "
+                        "VALUES ('LOCK_NOT_AVAILABLE', %s, 'add_employee', %s, %s, 3)", (msg, db_app.fingerprint(msg), recovered))
+    assert db_app.error_details(2)["history"].endswith(": 1 failed, 1 fixed itself on retry")
+
+
+def test_the_explanation_is_written_once_from_masked_text_and_saved(client, monkeypatch, prompt_seen):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    calls = []
+    real = db_app.generate_answer
+    monkeypatch.setattr(db_app, "generate_answer", lambda q, c: calls.append(q) or real(q, c))
+    assert db_app.explain_error(1) == "the answer"
+    sent = prompt_seen["prompt"] + prompt_seen["context"]
+    assert "ann@x.com" not in sent and "<email>" in sent                     # OpenAI sees masked text only
+    assert "PostgreSQL" in prompt_seen["prompt"]
+    for heading in ("What happened", "Why it happens", "How to fix it", "How to stop it happening again"):
+        assert heading in prompt_seen["prompt"]
+    assert db_app.explain_error(1) == "the answer" and len(calls) == 1                     # saved, not asked again
+    assert db_app.error_details(1)["explanation"] == "the answer"
 
 
 def test_a_similar_link_shows_the_number_of_the_alert_it_opens(client):

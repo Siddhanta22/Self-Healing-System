@@ -253,18 +253,38 @@ def short_error(error_msg: str, limit: int = 300):
     return text, cut
 
 
-def _analysis_text(analysis, parsed) -> str:
-    if parsed:
-        parts = [f"*Cause*  {markdown_to_slack(parsed['cause'])}"]
-        if parsed["check"]:
-            parts.append(f"*Check*  {markdown_to_slack(parsed['check'])}")
-        parts.append("*Fix*\n" + "\n".join(f"• {markdown_to_slack(f)}" for f in parsed["fix"]))
-        if parsed["code"]:
-            parts.append(f"```{_code_text(parsed['code'][:1200])}```")
-        return clip_for_slack("\n".join(parts), limit=2800)      # Slack rejects a block over 3000 characters
-    if analysis:
-        return clip_for_slack(markdown_to_slack(analysis), limit=1500)
-    return "_Automated analysis is unavailable right now; see the server logs._"
+ALERT_FIX_STEPS = 2     # more makes Slack fold the alert behind "Show more"; the rest is in Details
+
+
+def _analysis_texts(analysis, parsed, interactive) -> list:
+    """The analysis as section texts: cause (and check), then fix. Separate sections keep each
+    one short, so Slack doesn't fold it. With a Details button, only the first steps are shown
+    and the rest (and the code) is left to Details; without one, everything is shown."""
+    if not parsed:
+        if analysis:
+            return [clip_for_slack(markdown_to_slack(analysis), limit=1500)]
+        return ["_Automated analysis is unavailable right now; see the server logs._"]
+    head = f"*Cause*  {markdown_to_slack(parsed['cause'])}"
+    if parsed["check"]:
+        head += f"\n*Check*  {markdown_to_slack(parsed['check'])}"
+    steps, code, hint = parsed["fix"], parsed["code"], ""
+    if interactive:
+        more, example = len(steps) > ALERT_FIX_STEPS, bool(code)
+        hint = ("More steps and an example" if more and example else "More steps" if more
+                else "An example" if example else "")
+        steps, code = steps[:ALERT_FIX_STEPS], None
+    fix = "*Fix*\n" + "\n".join(f"• {markdown_to_slack(f)}" for f in steps)
+    if code:
+        fix += f"\n```{_code_text(code[:1200])}```"
+    if hint:
+        fix += f"\n_{hint} in *Details*._"
+    return [clip_for_slack(head, limit=2800), clip_for_slack(fix, limit=2800)]   # Slack's limit is 3000 a block
+
+
+def _fixed_before_line(when, who, note, url) -> str:
+    label = f"<{url}|Fixed before>" if url else "Fixed before"
+    return (f"✅ {label} by {slack_escape(who)} on {slack_escape(when)}"
+            + (f": “{slack_escape(note)}”" if note else ""))
 
 
 def history_text(count, since, recovered=0, held_back=0):
@@ -291,7 +311,7 @@ def build_slack_payload(*, category, severity, error_msg, analysis, source="", e
 
     `analysis` is the LLM's reply (fixed format, or free text as a fallback, or None).
     `fixed_before` holds (when, who, note, url) and `similar` holds (id, summary, url).
-    `interactive` is True when the bot posts it: only then can Resolve, Full error and
+    `interactive` is True when the bot posts it: only then can Resolve, Details and
     replies be handled, so the webhook version leaves them out."""
     emoji, color = SEVERITY_STYLE.get(severity, ("⚠️", "#888888"))
     parsed = parse_analysis(analysis)
@@ -300,10 +320,10 @@ def build_slack_payload(*, category, severity, error_msg, analysis, source="", e
     short, cut = short_error(error_msg)
     error_block = f"```{_code_text(short)}```" if short else ""
     if cut:
-        error_block += "\n_…cut short. " + ("Click *Full error* to see all of it._" if interactive and error_id
+        error_block += "\n_…cut short. " + ("Click *Details* to see all of it._" if interactive and error_id
                                             else "The full error is in the dashboard._")
 
-    blocks = [_section(_analysis_text(analysis, parsed))]
+    blocks = [_section(t) for t in _analysis_texts(analysis, parsed, interactive and error_id is not None)]
     if error_block:
         blocks.append(_section(error_block))
     evidence = [f"*Still failing* after {attempts} tries"] if attempts > 1 else []
@@ -311,10 +331,8 @@ def build_slack_payload(*, category, severity, error_msg, analysis, source="", e
         evidence.append(seen)
     if evidence:
         blocks.append(_context(" · ".join(evidence)))
-    for when, who, note, url in fixed_before:
-        label = f"<{url}|Fixed before>" if url else "Fixed before"
-        blocks.append(_context(f"✅ {label} by {slack_escape(who)} on {slack_escape(when)}"
-                               + (f": “{slack_escape(note)}”" if note else "")))
+    for fix in fixed_before:
+        blocks.append(_context(_fixed_before_line(*fix)))
     if similar:
         links = [f"<{url}|#{sid} {slack_escape(summary)}>" if url else f"#{sid} {slack_escape(summary)}"
                  for sid, summary, url in similar]
@@ -324,8 +342,8 @@ def build_slack_payload(*, category, severity, error_msg, analysis, source="", e
     if interactive and error_id is not None:
         buttons.append({"type": "button", "action_id": "resolve", "value": str(error_id), "style": "primary",
                         "text": {"type": "plain_text", "text": "Resolve"}})
-        buttons.append({"type": "button", "action_id": "full_error", "value": str(error_id),
-                        "text": {"type": "plain_text", "text": "Full error"}})
+        buttons.append({"type": "button", "action_id": "details", "value": str(error_id),
+                        "text": {"type": "plain_text", "text": "Details"}})
     if dashboard_link:
         buttons.append({"type": "button", "action_id": "open_dashboard", "url": dashboard_link,
                         "text": {"type": "plain_text", "text": "Dashboard"}})
@@ -381,9 +399,48 @@ def build_recovered_payload(category, source, error_code, attempts, waited_secon
             "attachments": [{"color": RECOVERED_COLOR, "blocks": blocks}]}
 
 
-def full_error_view(d: dict) -> dict:
-    """The Full error popup: the complete, unmasked error and its details. Only the person who
-    clicked sees it. `d` comes from db_app.error_details()."""
+_HEADING_RE = re.compile(r"^\s*#{1,6}\s")
+
+def _explanation_texts(explanation: str) -> list:
+    """The AI's Markdown explanation as section texts, one per heading, each under Slack's limit."""
+    parts, current, in_fence = [], [], False
+    for line in explanation.strip().splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and _HEADING_RE.match(line) and current:
+            parts.append(current)
+            current = []
+        current.append(line)
+    if current:
+        parts.append(current)
+    texts = [markdown_to_slack("\n".join(p)) for p in parts]
+    return [clip_for_slack(t, limit=2900) for t in texts if t][:20]
+
+
+DETAILS_LOADING = "_Writing a detailed explanation… this takes a few seconds._"
+DETAILS_FAILED = "_The detailed explanation isn't available right now. Close this and click *Details* again to retry._"
+
+
+def details_view(d: dict, explanation: str = None, failed: bool = False) -> dict:
+    """The Details popup. Only the person who clicked sees it. Top to bottom: the title, the AI's
+    detailed explanation (or a note that it is being written or failed, with the alert's own
+    analysis in full meanwhile), the error's
+    history and past fixes, then the complete, unmasked error and its facts.
+    `d` comes from db_app.error_details()."""
+    title = d.get("title") or fallback_title(d["category"], d["source"])
+    blocks = [_section(f"*{slack_escape(title)}*")]
+    if explanation:
+        blocks += [_section(t) for t in _explanation_texts(explanation)]
+    else:
+        blocks.append(_section(DETAILS_FAILED if failed else DETAILS_LOADING))
+        # Meanwhile, the alert's own analysis in full: the steps and code the alert left for Details
+        parsed = parse_analysis(d.get("analysis"))
+        if parsed:
+            blocks += [_section(t) for t in _analysis_texts(d["analysis"], parsed, interactive=False)]
+
+    history = [f"*History*\n{d['history']}"] + [_fixed_before_line(*f) for f in d.get("fixed_before", [])]
+    blocks += [{"type": "divider"}, _section("\n".join(history)), {"type": "divider"}]
+
     chunks = _escaped_chunks(d["error_message"].strip() or "(empty message)", 2900)[:20]
     if d["recovered"]:
         tries = f"{d['attempts']} (recovered on try {d['attempts']})"
@@ -392,11 +449,10 @@ def full_error_view(d: dict) -> dict:
     else:
         tries = f"{d['attempts']}" + (" (still failing after retries)" if d["attempts"] > 1 else "")
     codes = d["error_code"] + (f" · PostgreSQL {d['pgcode']}" if d.get("pgcode") else "")
-    seen = f"{d['seen']}×" + (" (first time)" if d["seen"] <= 1 else "")
     facts = [("Where", d["source"]), ("When", d["created_at"]),
-             ("Category", f"{_label(d['category'])} · {d['severity'].title()}"), ("Codes", codes),
-             ("Tries", tries), ("Seen", seen)]
-    blocks = [_section("*Full error*")] + [_section(f"```{c}```") for c in chunks] + [{"type": "divider"}]
+             ("Category", f"{_label(d['category'])} · {d['severity'].title()}"), ("Codes", codes), ("Tries", tries)]
+    blocks += [_section("*Full error*")] + [_section(f"```{c}```") for c in chunks]
     blocks.append(_section("\n".join(f"*{k}*  {slack_escape(str(v))}" for k, v in facts)))
+    blocks.append(_context("Questions? Reply in the alert's thread and the bot will answer."))
     return {"type": "modal", "title": {"type": "plain_text", "text": f"Error #{d['id']}"[:24]},
             "close": {"type": "plain_text", "text": "Close"}, "blocks": blocks}

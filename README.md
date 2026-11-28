@@ -68,13 +68,14 @@ Adding another source, such as application exceptions or a terminal or log strea
 ┃ Check  Find the blocking session: SELECT pid, query FROM pg_stat_activity WHERE …
 ┃ Fix    • Keep long-running transactions short
 ┃        • Retry the insert once the lock clears
+┃        More steps and an example in Details
 ┃
 ┃  Table lock detected while inserting employee (…): canceling statement due to lock timeout
 ┃
 ┃ Still failing after 3 tries · Happened 4 times since Nov 28: 3 failed, 1 fixed itself on retry
 ┃ ✅ Fixed before by Ann on Nov 21: "killed a long-running report query"      ← opens that thread
 ┃ Similar: #12 Table locked while listing employees                          ← opens #12's thread
-┃ [Resolve]  [Full error]  [Dashboard]
+┃ [Resolve]  [Details]  [Dashboard]
 ┃ #42 · Lock contention · Reply in this thread to ask the bot anything
 
    └ Engineer:  how do I find which session is holding the lock?
@@ -82,10 +83,11 @@ Adding another source, such as application exceptions or a terminal or log strea
 ```
 
 - **Title:** written by the LLM (at most 60 characters), with a rule-based fallback such as "Lock contention in add_employee". It is shown once and is also the phone notification. The dot shows severity and turns into ✅ when the alert is resolved.
-- **Cause and fix come first,** in a fixed format (Cause, an optional Check, 1–3 Fix steps, an optional code snippet), so every alert reads the same way. A reply that ignores the format is shown as it is.
-- **The error itself** is shortened to its first line and DETAIL line. **Full error** opens a popup, visible only to whoever clicked, with the complete unmasked error and its details (source, time, codes, tries, how often it was seen).
+- **Cause and fix come first,** in a fixed format (Cause, an optional Check, 1–3 Fix steps, an optional code snippet), so every alert reads the same way. The alert shows the first 2 steps, so Slack doesn't fold it behind "Show more"; the rest is in Details. A reply that ignores the format is shown as it is.
+- **The error itself** is shortened to its first line and DETAIL line.
+- **Details** opens a popup, visible only to whoever clicked. It holds a longer explanation (What happened, Why it happens, How to fix it with every step and code, How to stop it happening again), the error's history and past fixes, and the complete unmasked error with its source, time, codes and tries. The explanation is written by the LLM on the first click (one extra call, from masked text like every other call) and saved, so later clicks open instantly and cost nothing. The popup opens at once and fills in a few seconds later, because Slack allows an app only 3 seconds to open one.
 - **Links stay in Slack:** "Fixed before" and "Similar" open the earlier alert's thread, or the dashboard when there isn't one.
-- **Recovered notes** (🩹) and resolved alerts (✅) use the same layout. Alerts sent through the backup webhook leave out Resolve, Full error and the reply hint, since no bot is there to handle them.
+- **Recovered notes** (🩹) and resolved alerts (✅) use the same layout. Alerts sent through the backup webhook leave out Resolve, Details and the reply hint, and show every Fix step and the code instead, since no bot is there to handle them.
 
 ## How it works
 

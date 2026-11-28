@@ -23,6 +23,10 @@ class FakeClient:
 
     def views_open(self, trigger_id, view):
         self.views = getattr(self, "views", []) + [{"trigger_id": trigger_id, "view": view}]
+        return {"ok": True, "view": {"id": f"V{len(self.views)}"}}
+
+    def views_update(self, view_id, view):
+        self.view_updates = getattr(self, "view_updates", []) + [{"view_id": view_id, "view": view}]
         return {"ok": True}
 
     def conversations_history(self, channel, latest, inclusive, limit):
@@ -314,36 +318,59 @@ def test_resolving_without_a_resolve_function_does_nothing_instead_of_crashing()
 
 
 
-# --- The Full error button ---------------------------------------------------------------------
+# --- The Details button -------------------------------------------------------------------------
 
-def make_details_bot(details):
+ERROR_57 = {"id": 57, "error_message": "null value in column \"name\"\nDETAIL: Failing row contains (57, null, p@x.com)",
+            "source": "add_employee", "created_at": "Nov 28, 2:02 PM", "category": "CONSTRAINT_VIOLATION",
+            "severity": "MEDIUM", "error_code": "NOT_NULL_VIOLATION", "pgcode": "23502", "attempts": 1,
+            "auto_fixable": False, "recovered": False, "title": "Missing name", "history": "First time seen",
+            "fixed_before": [], "explanation": None}
+
+
+def make_details_bot(details, explain=None):
     client = FakeClient()
     bot = SelfHealBot(client, BOT, lambda q, e, h: "", lambda ch, ts: None, executor=SyncExecutor(),
-                      details_fn=lambda error_id: details.get(error_id))
+                      details_fn=lambda error_id: details.get(error_id), explain_fn=explain)
     return bot
 
 
-def test_full_error_opens_a_popup_with_the_real_error():
-    details = {57: {"id": 57, "error_message": "null value in column \"name\"\nDETAIL: Failing row contains (57, null, p@x.com)",
-                    "source": "add_employee", "created_at": "Nov 28, 2:02 PM", "category": "CONSTRAINT_VIOLATION",
-                    "severity": "MEDIUM", "error_code": "NOT_NULL_VIOLATION", "pgcode": "23502", "attempts": 1,
-                    "auto_fixable": False, "recovered": False, "seen": 1}}
-    bot = make_details_bot(details)
-    bot.open_full_error("trig-9", "57")
+def test_details_opens_at_once_then_fills_in_the_explanation():
+    asked = []
+    bot = make_details_bot({57: dict(ERROR_57)}, explain=lambda error_id: asked.append(error_id) or "## What happened\nNo name.")
+    bot.open_details("trig-9", "57")
     opened = bot.client.views[0]
-    assert opened["trigger_id"] == "trig-9" and opened["view"]["title"]["text"] == "Error #57"
+    assert opened["trigger_id"] == "trig-9" and "Writing a detailed explanation" in str(opened["view"])
     assert "p@x.com" in str(opened["view"]) and bot.client.posts == []        # only the clicker sees it
+    update = bot.client.view_updates[0]
+    assert update["view_id"] == "V1" and "*What happened*" in str(update["view"]) and asked == [57]
+    assert "Writing" not in str(update["view"])
 
 
-def test_full_error_for_a_missing_error_says_so():
+def test_details_already_explained_opens_complete_without_asking_the_ai():
+    asked = []
+    bot = make_details_bot({57: dict(ERROR_57, explanation="## What happened\nSaved.")}, explain=lambda e: asked.append(e))
+    bot.open_details("trig-9", "57")
+    assert "Saved." in str(bot.client.views[0]["view"]) and asked == [] and not hasattr(bot.client, "view_updates")
+
+
+def test_details_says_so_when_the_explanation_fails():
+    def broken(error_id):
+        raise RuntimeError("OpenAI is down")
+    bot = make_details_bot({57: dict(ERROR_57)}, explain=broken)
+    bot.open_details("trig-9", "57")
+    view = str(bot.client.view_updates[0]["view"])
+    assert "isn't available right now" in view and "p@x.com" in view           # the rest is still there
+
+
+def test_details_for_a_missing_error_says_so():
     bot = make_details_bot({})
-    bot.open_full_error("trig-9", "99")
+    bot.open_details("trig-9", "99")
     assert "can't find error #99" in str(bot.client.views[0]["view"])
 
 
-def test_full_error_when_the_database_is_down_says_so():
+def test_details_when_the_database_is_down_says_so():
     def down(error_id):
         raise RuntimeError("database pool busy")
     bot = SelfHealBot(FakeClient(), BOT, lambda q, e, h: "", lambda ch, ts: None, executor=SyncExecutor(), details_fn=down)
-    bot.open_full_error("trig-9", "5")
+    bot.open_details("trig-9", "5")
     assert "can't load error #5" in str(bot.client.views[0]["view"])
