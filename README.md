@@ -4,6 +4,8 @@
 
 Self-Heal is an automated debugging system for backend services. The moment an error is caught, it classifies the error, checks it against everything the system has seen before, works out what it means, and posts the cause, a severity label and a suggested fix to Slack. By the time an engineer opens the alert, the first stage of debugging is already done. Follow-up questions go in the alert's thread, where the **@SelfHeal** bot answers with the error, its history and similar past errors in hand.
 
+Temporary failures, such as a lock timeout or a dropped connection, are retried automatically and usually never reach a person. When an engineer fixes something else, one click on **✅ Resolved** records what fixed it, and the next time that error (or a similar one) appears, the alert and the bot start from that fix.
+
 This version is built and demonstrated on PostgreSQL errors. The pipeline itself (catch, classify, retrieve similar past errors, explain, alert) is not tied to a database, and the same approach can be pointed at other parts of a backend. See [Scope](#scope).
 
 ## What I set out to build
@@ -11,22 +13,24 @@ This version is built and demonstrated on PostgreSQL errors. The pipeline itself
 Most of the time spent debugging goes to reading, not fixing: finding the error, working out what it means, and checking whether it has happened before. The goal was to take that work out of the loop, so an engineer starts at "which fix do I apply?" instead of "what is this?".
 
 - **Shorter path from failure to understanding.** The explanation arrives with the alert, not after a search.
-- **A system that remembers.** Every error is embedded and stored, so past incidents are searchable by meaning and feed into the next explanation.
-- **Trustworthy by design.** Severity and category come from fixed rules, so the same error always gets the same label. The LLM explains and suggests, and a human decides what to apply.
+- **A system that remembers.** Every error is embedded and stored, so past incidents are searchable by meaning and feed into the next explanation. So are the fixes your team records, so the next explanation starts from what actually worked.
+- **Heal what is safe to heal.** Errors that a second try can fix are retried automatically. Everything else goes to a person.
+- **Trustworthy by design.** Severity, category and whether to retry come from fixed rules, so the same error is always handled the same way. The LLM explains and suggests, and a human decides what to apply.
 
 ## Debugging today vs. with Self-Heal
 
 | | Traditional debugging | With Self-Heal |
 |---|---|---|
 | **How you find out** | The error sits in a log file or ticket backlog until someone looks | A Slack alert at the moment it happens |
+| **Temporary failures** | A lock timeout or dropped connection reaches the user as an error | Retried automatically; the user usually never sees it, and the team gets a short note |
 | **Understanding it** | Copy the stack trace into a search engine or an LLM and read through threads | A plain explanation of the cause comes with the alert |
 | **Triage** | The engineer judges how serious it is | A LOW, MEDIUM or HIGH label from fixed rules, the same every time |
 | **Past incidents** | Depends on someone remembering or searching old tickets | Similar past errors are found by vector search and used in the explanation |
-| **First fix** | Start from scratch | A suggested fix and prevention steps written for that category of error |
+| **First fix** | Start from scratch | A suggested fix and prevention steps written for that category of error, plus "Fixed before" with the note from last time |
 | **Follow-up questions** | Open a new tab and re-explain the context | Reply in the alert's Slack thread. @SelfHeal already knows which error it is, how often it has happened and what came before |
-| **Knowledge over time** | Stays in people's heads or buried in tickets | Every error is added to the index, so the next one is explained with more context |
+| **Knowledge over time** | Stays in people's heads or buried in tickets | Every error is added to the index, and every resolution keeps its "What fixed it?" note, so the next one is explained with more context |
 
-Self-Heal doesn't replace the engineer, and it doesn't apply fixes on its own. It gets them to the point of making the decision, faster.
+Self-Heal doesn't replace the engineer. Apart from retrying temporary failures, it doesn't change anything on its own: it gets the engineer to the point of making the decision, faster.
 
 ## What it does
 
@@ -36,9 +40,9 @@ Self-Heal doesn't replace the engineer, and it doesn't apply fixes on its own. I
 - **Looks up similar past errors** using vector search, so the explanation can build on what has already been seen.
 - **Explains it and suggests a fix** using an OpenAI chat model (`gpt-4o-mini` by default), with a prompt written for that category of error.
 - **Posts the result to Slack** as the @SelfHeal bot. Repeats of the same error within 10 minutes are counted, not re-alerted.
-- **Remembers how errors were fixed.** Each alert has a ✅ **Resolved** button. It asks "What fixed it?" (optional), marks the alert's error and the repeats grouped under it as resolved, turns the alert green and says so in its thread. When the same error happens again, the new alert shows "✅ Fixed before (Nov 28, Siddhanta): …", and the LLM is given that fix, and fixes for similar errors, as context for its analysis and its answers.
+- **Remembers how errors were fixed.** Each alert has a ✅ **Resolved** button. It asks "What fixed it?" (optional), marks the alert's error and the repeats grouped under it as resolved, turns the alert green and says so in its thread. When the same error happens again, the new alert shows "✅ Fixed before (Nov 28, Ann): …", and the LLM is given that fix, and fixes for similar errors, as context for its analysis and its answers.
 - **Answers follow-up questions in Slack.** Reply in an alert's thread and @SelfHeal answers about that error, keeping track of the conversation so far. Mention it anywhere ("@SelfHeal what failed most today?") for a general question. Once it has answered in a thread, follow-ups there need no @mention. Answers are short unless you ask for more.
-- **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, filters by severity and category, repeat counts, a detail view for each error (full message, how often it has happened, similar past errors), and toast messages for new errors. Each error links to its Slack thread ("Open in Slack"), so the overview and the conversation are one click apart.
+- **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, each error's status (🔴 Open, ✅ Resolved, 🩹 Recovered), filters by severity and category plus "Open only", repeat counts, a detail view for each error (full message, how often it has happened, retries, who resolved it and how, similar past errors), and toast messages for new errors. Each error links to its Slack thread ("Open in Slack"), so the overview and the conversation are one click apart.
 
 The app that triggers the errors is a small employee directory (add and view employees). It exists so the whole pipeline can be run and demoed end to end against a real PostgreSQL database.
 
@@ -63,7 +67,7 @@ Self-Heal  APP
 🟠 Lock Contention · MEDIUM
 💬 Reply in this thread to ask questions about this error
 🔁 Retried 2× automatically: still failing
-✅ Fixed before (Nov 21, Siddhanta): "killed a long-running report query"
+✅ Fixed before (Nov 21, Ann): "killed a long-running report query"
 Source: add_employee          Error code: LOCK_NOT_AVAILABLE
 Auto-fixable: Yes             Severity: Medium
 What happened:
@@ -81,13 +85,17 @@ Analysis:
 
 ```mermaid
 graph LR
-    A[Database error] --> B[Log to Postgres]
+    A[Database error] --> R{Temporary?}
+    R -- "yes: retry up to 3 tries" --> OK[Recovered: short note]
+    R -- "no, or retries failed" --> B[Log to Postgres]
     B --> C[Classify by SQLSTATE]
     C --> D[Wrap in category prompt]
-    D --> E[Search FAISS for similar past errors]
+    D --> E[Search FAISS for similar errors and past fixes]
     E --> F[LLM explains and suggests a fix]
     F --> G[Slack alert from @SelfHeal]
     G --> I[Thread replies answered by @SelfHeal]
+    G --> J[Resolved: note saved for next time]
+    J -.-> E
     B --> H[Embed and store in FAISS]
 ```
 
@@ -96,13 +104,13 @@ graph LR
 1. **Catch and log.** Flask route handlers catch the exception. The error goes into the `error_logs` table.
 2. **Classify.** PostgreSQL attaches a standard five-character SQLSTATE code to every error (for example `23505` for a duplicate key, `55P03` for a lock timeout). The code is looked up in a table to get the category and severity. If an error has no code, a fallback matches whole words in the message.
 3. **Build the prompt.** Each category has its own prompt, such as "You are a database expert specializing in data integrity", so a lock error and a permissions error get different advice.
-4. **Find similar past errors.** The error text, with email addresses and quoted values masked, is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. This lookup happens *before* the new error is stored, so an error is never matched against itself. Matches are kept only if their squared L2 distance is 0.5 or less. In testing, the same error with different values scored 0.0, closely related errors 0.3 to 0.4, different errors on the same table 0.6 and up, and unrelated text 1.9 and up. If nothing passes, the LLM answers from its own knowledge.
+4. **Find similar past errors.** The error text, with email addresses, quoted values and empty (`None`) fields masked, is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. This lookup happens *before* the new error is stored, so an error is never matched against itself. Matches are kept only if their squared L2 distance is 0.5 or less. In testing, the same error with different values scored 0.0, closely related errors 0.3 to 0.4, different errors on the same table 0.6 and up, and unrelated text 1.9 and up. If nothing passes, the LLM answers from its own knowledge.
 5. **Explain.** The error and any matching past errors go to the chat model through a LangChain pipeline, with a prompt that asks for a short Slack-sized answer.
 6. **Alert.** The answer is converted from Markdown to Slack formatting and posted by the @SelfHeal bot. Where it was posted is saved on the error's row. If the bot can't post (no token, or a Slack API failure), the incoming webhook posts the alert instead, so it isn't lost; replies to that one aren't answered. Steps 4 to 6 run in a background thread, so the request that hit the error gets its response immediately. The error is then added to FAISS (once per distinct error), so the next similar error has more to draw on.
 7. **Answer follow-ups.** The bot keeps a connection open to Slack (Socket Mode, so no public URL is needed). A reply in an alert's thread is matched to its error through the saved message ID. In any other thread the bot answers only if it was mentioned or has already answered there, so a conversation continues without repeating the mention. The bot posts "Looking into it…", builds a prompt from the error, the thread so far, the database schema, recent errors and past fixes, and replaces the placeholder with the answer. It ignores its own messages, edits and other threads, answers an event Slack resends only once, and lets each person ask 5 questions a minute.
 8. **Resolve.** The Resolved button opens a popup; on submit the resolution (who, when, the note) is saved in a `resolutions` table and linked to the alert's error and the repeats grouped under it. Older occurrences, which had their own alerts, are not touched. The alert is updated in place and the thread is told. Past resolutions are looked up by the error's fingerprint (same error) and through the similar errors found in step 4, and their notes, masked, go into the LLM's context.
 
-OpenAI only sees masked text: error messages, questions and thread history have emails and quoted values replaced, and no employee rows are sent. The Slack alert itself shows the original error, so the engineer can see which value conflicted.
+OpenAI only sees masked text: error messages, questions, thread history and resolution notes have emails and quoted values replaced, and no employee rows are sent. The Slack alert itself shows the original error, so the engineer can see which value conflicted.
 
 ### Error categories
 
@@ -164,6 +172,8 @@ CREATE TABLE error_logs (
 );
 ```
 
+On startup the app adds the rest itself: the fingerprint, Slack link, retry and alert-grouping columns on `error_logs`, and the `resolutions` table. Running it against an existing database is safe.
+
 ### 2. Configure environment variables
 
 Create a `.env` file in the project root. It is gitignored.
@@ -173,7 +183,7 @@ OPENAI_API_KEY=sk-your-key-here
 OPENAI_CHAT_MODEL=gpt-4o-mini   # optional; this is the default
 SLACK_BOT_TOKEN=xoxb-...        # the bot: posts alerts and answers questions
 SLACK_APP_TOKEN=xapp-...        # Socket Mode connection
-SLACK_CHANNEL=#all-slackers     # where alerts go (name or ID)
+SLACK_CHANNEL=#alerts           # where alerts go (name or ID)
 SLACK_WEBHOOK=https://hooks.slack.com/services/xxx/yyy/zzz   # backup for alerts
 DATABASE_URL=postgresql+psycopg2://user:pass@localhost:5432/self_healing_app
 APP_URL=http://127.0.0.1:5001   # used for the "Open in dashboard" button in alerts
@@ -248,12 +258,13 @@ The integration tests cover the employee endpoints, duplicate and lock errors, 4
 - Email addresses and quoted values are masked before an error is sent to OpenAI or stored in the index. Other personal data, such as a name that appears unquoted in an error message, is not detected. The Slack alert shows the original error.
 - The LLM's answer is not checked before it goes to Slack. A confident but wrong fix is possible, which is why nothing is applied automatically.
 - Alert grouping is kept in memory, so a restart starts a new 10-minute window.
-- The add-employee and list-employees paths are wired into error handling. Of the seven categories, duplicate-data, lock, and not-null constraint errors have been tested end to end.
+- Only the add-employee and list-employees paths are wired into error handling and automatic retry; other code would need to use `run_with_retry`. Of the seven categories, duplicate-data, lock (both recovered and failed), and not-null constraint errors have been tested end to end.
 - The dashboard loads the 100 most recent errors. Its filters and its "High Severity", "Open" and "Recovered" counts cover those, not the whole table.
 - The bot reads a thread's last 6 messages as context; anything earlier in a long thread is not used.
-- Only the add-employee and list-employees paths are retried; other code would need to use `run_with_retry` too.
 - A resolution can't be undone yet. If the fix didn't work, the next alert for that error shows "Fixed before", which makes it visible.
-- While the database is locked, a request waits up to about 7.5 seconds before failing (it was 5 seconds before retries).
+- While the database is locked, a request waits up to about 7.5 seconds before failing, the cost of three tries.
+- Resolutions show the resolver's Slack username, not their display name (that needs the `users:read` scope).
+- Errors logged before automatic retry existed count as Open until someone resolves them.
 
 ## Future scope
 
