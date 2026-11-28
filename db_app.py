@@ -21,7 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from error_utils import (categorize_error, normalize_error, fingerprint,
-                         build_slack_payload, build_recovered_payload)
+                         build_slack_payload, build_recovered_payload, history_text)
 
 # Port 5000 is taken by AirPlay Receiver on macOS, so default to 5001.
 PORT = int(os.getenv("PORT", "5001"))
@@ -500,13 +500,10 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
         safe_msg = normalize_error(error_msg)   # no emails / row values sent to OpenAI or stored
         seen, analysis, similar_links, same_fixes = "", None, [], []
         try:
-            count, first_seen = db_fetch("SELECT count(*), min(created_at) FROM error_logs WHERE fingerprint = %s", (fp,))[0]
-            if count > 1:
-                seen = f"Seen {count}× since {slack_time(first_seen)}"
-                if held_back:
-                    seen += f" · {held_back} repeat alert{'s' if held_back != 1 else ''} held back"
-            else:
-                seen = "First time this error has been seen"
+            count, recovered, first_seen = db_fetch(
+                "SELECT count(*), count(*) FILTER (WHERE recovered), min(created_at) "
+                "FROM error_logs WHERE fingerprint = %s", (fp,))[0]
+            seen = history_text(count, slack_time(first_seen) if first_seen else "", recovered, held_back)
         except Exception as e:
             print("Could not load occurrence history:", e)
         try:

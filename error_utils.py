@@ -267,6 +267,19 @@ def _analysis_text(analysis, parsed) -> str:
     return "_Automated analysis is unavailable right now; see the server logs._"
 
 
+def history_text(count, since, recovered=0, held_back=0):
+    """How often this error has happened, for the alert's evidence line. `count` includes `recovered`."""
+    if count <= 1:
+        return "First time seen"
+    text = f"Happened {count} times since {since}"
+    if recovered:
+        text += (f": {count - recovered} failed, {recovered} "
+                 f"{'fixed itself' if recovered == 1 else 'fixed themselves'} on retry")
+    if held_back:
+        text += f" · {held_back} repeat{'s' if held_back != 1 else ''} since the last alert"
+    return text
+
+
 def build_slack_payload(*, category, severity, error_msg, analysis, source="", error_id=None, error_code="",
                         seen="", attempts=1, fixed_before=(), similar=(), dashboard_link=None,
                         interactive=False) -> dict:
@@ -293,9 +306,9 @@ def build_slack_payload(*, category, severity, error_msg, analysis, source="", e
     blocks = [_section(_analysis_text(analysis, parsed))]
     if error_block:
         blocks.append(_section(error_block))
-    evidence = [seen] if seen else []
-    if attempts > 1:
-        evidence.append(f"Retried {attempts}×, still failing")
+    evidence = [f"*Still failing* after {attempts} tries"] if attempts > 1 else []
+    if seen:
+        evidence.append(seen)
     if evidence:
         blocks.append(_context(" · ".join(evidence)))
     for when, who, note, url in fixed_before:

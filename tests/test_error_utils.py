@@ -1,7 +1,7 @@
 import pytest
 from psycopg2 import errorcodes
 from error_utils import (build_recovered_payload, mark_resolved, parse_analysis, fallback_title, short_error,
-                         full_error_view, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint)
+                         full_error_view, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint, history_text)
 
 
 @pytest.mark.parametrize("pgcode,expected", [
@@ -180,10 +180,18 @@ class TestAlert:
         assert "bad &lt;thing&gt;" in text and "Full error" in text
         assert "dashboard" in blocks_text(alert(error_msg="a\nCONTEXT: b", interactive=False)).lower()
 
-    def test_evidence_is_one_plain_line(self):
-        p = alert(seen="Seen 4× since Nov 28", attempts=3)
-        assert "Seen 4× since Nov 28 · Retried 3×, still failing" in blocks_text(p)
-        assert "Retried" not in blocks_text(alert(seen="Seen 1×"))
+    def test_evidence_leads_with_still_failing(self):
+        p = alert(seen="Happened 4 times since Nov 28", attempts=3)
+        assert "*Still failing* after 3 tries · Happened 4 times since Nov 28" in blocks_text(p)
+        assert "Still failing" not in blocks_text(alert(seen="First time seen"))
+
+    def test_history_text_in_plain_words(self):
+        assert history_text(1, "Nov 28") == "First time seen"
+        assert history_text(2, "Nov 28") == "Happened 2 times since Nov 28"
+        assert history_text(5, "Nov 28", recovered=1) == "Happened 5 times since Nov 28: 4 failed, 1 fixed itself on retry"
+        assert history_text(5, "Nov 28", recovered=2) == "Happened 5 times since Nov 28: 3 failed, 2 fixed themselves on retry"
+        assert history_text(5, "Nov 28", held_back=1) == "Happened 5 times since Nov 28 · 1 repeat since the last alert"
+        assert history_text(5, "Nov 28", held_back=3).endswith("3 repeats since the last alert")
 
     def test_fixed_before_and_similar_link_to_threads(self):
         p = alert(fixed_before=[("Nov 21", "Ann", "killed a <long> query", "https://s/p1")],
@@ -193,7 +201,7 @@ class TestAlert:
         assert "Similar: <https://s/p12|#12 Table locked while listing>" in text
 
     def test_only_state_emoji(self):
-        text = blocks_text(alert(seen="Seen 2×", attempts=3, similar=[(1, "x", "https://s")]))
+        text = blocks_text(alert(seen="Happened 2 times", attempts=3, similar=[(1, "x", "https://s")]))
         for icon in ("💬", "🔁", "🔎", "🆕", "📊"):
             assert icon not in text
 

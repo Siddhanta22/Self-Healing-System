@@ -36,7 +36,7 @@ Self-Heal doesn't replace the engineer. Apart from retrying temporary failures, 
 
 - **Catches the error** at the moment it happens and stores it in an `error_logs` table with its code, message and source.
 - **Classifies it** into one of seven categories with a severity (LOW, MEDIUM, HIGH). This uses fixed rules, not the LLM, so the label is always the same for the same error.
-- **Heals temporary failures by itself.** Lock timeouts, deadlocks and dropped connections are retried automatically: up to 3 tries, waiting at most 2 seconds for a lock each time, with 0.5s and 1s pauses (about 7.5s in the worst case). If a retry works, the user never sees an error and Slack gets a short 🩹 "Recovered automatically" note, with no LLM call. If every try fails, the alert says "Retried 2× automatically: still failing". Errors that would fail the same way again, such as a duplicate email, are not retried.
+- **Heals temporary failures by itself.** Lock timeouts, deadlocks and dropped connections are retried automatically: up to 3 tries, waiting at most 2 seconds for a lock each time, with 0.5s and 1s pauses (about 7.5s in the worst case). If a retry works, the user never sees an error and Slack gets a short 🩹 "Recovered automatically" note, with no LLM call. If every try fails, the alert says "Still failing after 3 tries". Errors that would fail the same way again, such as a duplicate email, are not retried.
 - **Looks up similar past errors** using vector search, so the explanation can build on what has already been seen.
 - **Explains it and suggests a fix** using an OpenAI chat model (`gpt-4o-mini` by default), with a prompt written for that category of error.
 - **Posts the result to Slack** as the @SelfHeal bot. Repeats of the same error within 10 minutes are counted, not re-alerted.
@@ -71,7 +71,7 @@ Adding another source, such as application exceptions or a terminal or log strea
 ┃
 ┃  Table lock detected while inserting employee (…): canceling statement due to lock timeout
 ┃
-┃ Seen 4× since Nov 28 · Retried 3×, still failing
+┃ Still failing after 3 tries · Happened 4 times since Nov 28: 3 failed, 1 fixed itself on retry
 ┃ ✅ Fixed before by Ann on Nov 21: "killed a long-running report query"      ← opens that thread
 ┃ Similar: #12 Table locked while listing employees                          ← opens #12's thread
 ┃ [Resolve]  [Full error]  [Dashboard]
