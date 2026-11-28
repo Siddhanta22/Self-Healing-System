@@ -96,6 +96,7 @@ def slack_escape(text: str) -> str:
 
 _QUOTED_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
 _FAILING_ROW_RE = re.compile(r"Failing row contains \(.*\)", re.DOTALL)
+_NONE_VALUE_RE = re.compile(r"=None\b")
 
 def normalize_error(text: str) -> str:
     """Strip the data values out of an error message, keeping its shape.
@@ -108,6 +109,9 @@ def normalize_error(text: str) -> str:
     text are not detected."""
     text = _FAILING_ROW_RE.sub("Failing row contains (<row>)", text)
     text = _QUOTED_LITERAL_RE.sub("'<value>'", text)
+    # Our own messages print fields Python-style, so an empty one is "department=None", not
+    # quoted. Mask it the same way, or one error splits into two kinds depending on the data.
+    text = _NONE_VALUE_RE.sub("='<value>'", text)
     return scrub_pii(text)
 
 

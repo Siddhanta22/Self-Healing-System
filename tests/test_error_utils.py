@@ -177,3 +177,15 @@ class TestRetryAndResolveMessages:
         p = build_recovered_payload("CONNECTION_ISSUE", "get_employees", "CONNECTION_FAILURE", attempts=2,
                                     waited_seconds=0.6, error_msg="connection reset", max_attempts=3)
         assert "try 2 of 3" in str(p["attachments"][0]["blocks"])
+
+
+def test_an_empty_field_doesnt_make_the_same_error_look_different():
+    """A lock message prints Python values: a missing department is department=None, not quoted."""
+    with_dept = "Table lock detected while inserting employee (name='Ann', email='a@x.com', department='QA'): lock timeout"
+    without = "Table lock detected while inserting employee (name='Bob', email='b@x.com', department=None): lock timeout"
+    assert fingerprint(with_dept) == fingerprint(without)
+    assert "None" not in normalize_error(without)
+
+
+def test_the_word_none_in_ordinary_text_is_kept():
+    assert normalize_error("None of the rows matched") == "None of the rows matched"
