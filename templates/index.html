@@ -28,9 +28,13 @@
           <div class="stat-label">High Severity (recent)</div>
           <div class="stat-value" id="stat-high">–</div>
         </div>
+        <div class="stat accent-warn">
+          <div class="stat-label">Open (recent)</div>
+          <div class="stat-value" id="stat-open">–</div>
+        </div>
         <div class="stat accent-ok">
-          <div class="stat-label">Auto-fixable (recent)</div>
-          <div class="stat-value" id="stat-autofix">–</div>
+          <div class="stat-label">Recovered automatically (recent)</div>
+          <div class="stat-value" id="stat-recovered">–</div>
         </div>
       </div>
 
@@ -67,7 +71,7 @@
 
       <section class="card">
         <h2>Recent Errors &amp; Diagnostics</h2>
-        <p class="subtitle">Every failure is categorized, scored for severity, and checked for auto-fixability. Click a row for details.</p>
+        <p class="subtitle">Every failure is categorized and scored for severity. Lock and connection errors are retried automatically. Click a row for details.</p>
         <div class="filters" id="filters">
           <label>Severity
             <select id="f-severity">
@@ -77,6 +81,7 @@
           <label>Category
             <select id="f-category"><option value="">All</option></select>
           </label>
+          <label class="check"><input type="checkbox" id="f-open" /> Open only</label>
           <label class="check"><input type="checkbox" id="f-repeated" /> Repeated only</label>
           <span class="filter-count" id="filter-count"></span>
           <button type="button" class="ghost" id="f-reset" hidden>Reset filters</button>
@@ -137,6 +142,16 @@
         if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
         if (secs < 86400) return `${Math.round(secs / 3600)}h ago`;
         return formatTime(iso);
+      }
+
+      const STATUS = {
+        open: ['🔴 Open', 'status-open'],
+        resolved: ['✅ Resolved', 'status-resolved'],
+        recovered: ['🩹 Recovered', 'status-recovered'],
+      };
+      function statusBadge(status) {
+        const [text, cls] = STATUS[status] || STATUS.open;
+        return el('span', text, `status ${cls}`);
       }
 
       function severityBadge(severity) {
@@ -204,7 +219,7 @@
       let allErrors = [];
       let seenIds = null;                 // null until the first load, so existing errors aren't announced as new
       let quietNextRefresh = false;       // the user just caused this error; the form toast already told them
-      const filters = { severity: '', category: '', repeated: false };
+      const filters = { severity: '', category: '', repeated: false, open: false };
       try { Object.assign(filters, JSON.parse(sessionStorage.getItem('error-filters') || '{}')); } catch (e) {}
 
       function saveFilters() { try { sessionStorage.setItem('error-filters', JSON.stringify(filters)); } catch (e) {} }
@@ -221,20 +236,22 @@
         sel.value = filters.category;
         document.getElementById('f-severity').value = filters.severity;
         document.getElementById('f-repeated').checked = filters.repeated;
+        document.getElementById('f-open').checked = filters.open;
       }
 
       function visibleErrors() {
         return allErrors.filter(e =>
           (!filters.severity || e.severity === filters.severity) &&
           (!filters.category || e.category === filters.category) &&
-          (!filters.repeated || e.occurrences > 1));
+          (!filters.repeated || e.occurrences > 1) &&
+          (!filters.open || e.status === 'open'));
       }
 
       function renderErrors(newIds = new Set()) {
         const container = document.getElementById('errors');
         container.textContent = '';
         syncFilterControls();
-        const active = filters.severity || filters.category || filters.repeated;
+        const active = filters.severity || filters.category || filters.repeated || filters.open;
         document.getElementById('f-reset').hidden = !active;
         const rows = visibleErrors();
         document.getElementById('filter-count').textContent =
@@ -251,14 +268,15 @@
         const table = document.createElement('table');
         table.className = 'errors-table';
         const thead = document.createElement('thead');
-        thead.appendChild(headerRow(['ID', 'Category', 'Severity', 'Seen', 'Auto-fix', 'Source', 'Message', 'When']));
+        thead.appendChild(headerRow(['ID', 'Category', 'Severity', 'Seen', 'Status', 'Source', 'Message', 'When']));
         table.appendChild(thead);
         const tbody = document.createElement('tbody');
         rows.forEach(err => {
           const message = (err.error_message || '').replace(/\s+/g, ' ').trim();
           const tr = buildRow([err.id, err.category.replace(/_/g, ' '), null, `${err.occurrences}×`,
-                               err.auto_fixable ? 'Yes' : 'No', err.source, message, timeAgo(err.created_at)]);
+                               null, err.source, message, timeAgo(err.created_at)]);
           tr.children[2].appendChild(severityBadge(err.severity));
+          tr.children[4].appendChild(statusBadge(err.status));
           tr.children[3].className = err.occurrences > 1 ? 'seen-repeat' : '';
           tr.children[6].className = 'msg-cell';
           tr.children[6].title = err.error_message;
@@ -288,7 +306,8 @@
         allErrors = data.errors || [];
         document.getElementById('stat-errors').textContent = data.total ?? allErrors.length;
         document.getElementById('stat-high').textContent = data.high_severity_recent ?? '0';
-        document.getElementById('stat-autofix').textContent = data.auto_fixable_recent ?? '0';
+        document.getElementById('stat-open').textContent = data.open_recent ?? '0';
+        document.getElementById('stat-recovered').textContent = data.recovered_recent ?? '0';
 
         const newOnes = seenIds === null ? [] : allErrors.filter(e => !seenIds.has(e.id));
         seenIds = new Set(allErrors.map(e => e.id));
@@ -307,8 +326,9 @@
       document.getElementById('f-severity').addEventListener('change', ev => { filters.severity = ev.target.value; saveFilters(); renderErrors(); });
       document.getElementById('f-category').addEventListener('change', ev => { filters.category = ev.target.value; saveFilters(); renderErrors(); });
       document.getElementById('f-repeated').addEventListener('change', ev => { filters.repeated = ev.target.checked; saveFilters(); renderErrors(); });
+      document.getElementById('f-open').addEventListener('change', ev => { filters.open = ev.target.checked; saveFilters(); renderErrors(); });
       document.getElementById('f-reset').addEventListener('click', () => {
-        Object.assign(filters, { severity: '', category: '', repeated: false }); saveFilters(); renderErrors();
+        Object.assign(filters, { severity: '', category: '', repeated: false, open: false }); saveFilters(); renderErrors();
       });
 
       async function openError(id) {
@@ -331,14 +351,24 @@
         const head = el('div', undefined, 'dlg-badges');
         head.appendChild(severityBadge(d.severity));
         head.appendChild(el('span', d.category.replace(/_/g, ' '), 'dlg-category'));
+        head.appendChild(statusBadge(d.status));
         body.appendChild(head);
 
         const facts = el('dl', undefined, 'dlg-facts');
         [['Source', d.source], ['Error code', d.error_code], ['SQLSTATE', d.pgcode || '—'],
-         ['Auto-fixable', d.auto_fixable ? 'Yes' : 'No'],
+         ['Retried automatically', !d.auto_fixable ? 'No (a retry would fail the same way)'
+           : d.status === 'recovered' ? `Yes: recovered on try ${d.attempts}`
+           : d.attempts > 1 ? `Yes: still failing after ${d.attempts} tries`
+           : 'Yes for new errors (this one was not retried; it may predate automatic retry)'],
          ['Seen', `${d.occurrences}× (first ${formatTime(d.first_seen)}, last ${formatTime(d.last_seen)})`]]
           .forEach(([k, v]) => { facts.appendChild(el('dt', k)); facts.appendChild(el('dd', v)); });
         body.appendChild(facts);
+
+        if (d.resolution) {
+          body.appendChild(el('h3', 'Resolution'));
+          const note = d.resolution.note ? `“${d.resolution.note}”` : 'No note left.';
+          body.appendChild(el('p', `✅ Resolved by ${d.resolution.by}, ${formatTime(d.resolution.at)}. ${note}`, 'dlg-resolution'));
+        }
 
         body.appendChild(el('h3', 'What happened'));
         body.appendChild(el('pre', d.error_message, 'dlg-message'));
@@ -366,7 +396,9 @@
           open.target = '_blank';
           open.rel = 'noopener';
           body.appendChild(open);
-          body.appendChild(el('p', 'Reply in the alert\'s thread to ask @SelfHeal about this error.', 'subtitle'));
+          body.appendChild(el('p', d.status === 'open'
+            ? 'Reply in the alert\'s thread to ask the bot about it, or click ✅ Resolved there once it\'s fixed.'
+            : 'Reply in the alert\'s thread to ask the bot about this error.', 'subtitle'));
         } else {
           body.appendChild(el('p', 'This error has no Slack thread (its alert went out through the backup webhook, or was not sent).', 'subtitle'));
         }

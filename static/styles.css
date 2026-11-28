@@ -38,7 +38,7 @@ body {
 .container { max-width: 1080px; margin: 28px auto; padding: 0 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
 .container > * { min-width: 0; }   /* let wide tables scroll inside their card instead of widening the page */
 
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+.stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; }
 .stat {
   background: linear-gradient(160deg, var(--card-2), var(--card));
   border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px;
@@ -180,3 +180,10 @@ tr.row-new td { animation: flash 3.5s ease-out; }
 @media (prefers-reduced-motion: reduce) {
   tr.row-new td, .toast { animation: none; }
 }
+
+/* Error status: open, resolved by someone, or recovered by an automatic retry */
+.status { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.status-open { background: rgba(217,45,32,0.16); color: #ff8f84; }
+.status-resolved { background: rgba(46,182,125,0.16); color: #6fdcaa; }
+.status-recovered { background: rgba(138,143,152,0.18); color: var(--muted); }
+.dlg-resolution { margin: 0; font-size: 14px; }

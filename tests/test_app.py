@@ -37,14 +37,15 @@ class SyncExecutor:
 
 @pytest.fixture
 def client(monkeypatch):
-    alerts = []
+    alerts, recoveries = [], []
     monkeypatch.setattr(db_app, "_analyze_and_alert", lambda *a: alerts.append(a))
+    monkeypatch.setattr(db_app, "_post_recovered", lambda *a: recoveries.append(a))
     monkeypatch.setattr(db_app, "_alert_executor", SyncExecutor())   # run alerts inline so tests are deterministic
     db_app._alert_state.clear()
     with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
-        cur.execute("TRUNCATE employee, error_logs RESTART IDENTITY")
+        cur.execute("TRUNCATE employee, error_logs, resolutions RESTART IDENTITY")
     c = db_app.app.test_client()
-    c.alerts = alerts
+    c.alerts, c.recoveries = alerts, recoveries
     return c
 
 
@@ -65,6 +66,7 @@ def test_duplicate_email_is_409_logged_and_alerted(client):
     err = client.get("/api/errors").get_json()
     assert err["total"] == 1 and err["errors"][0]["error_code"] == "DUPLICATE_KEY"
     assert len(client.alerts) == 1 and client.alerts[0][0] == "DUPLICATE_DATA"
+    assert client.alerts[0][9] == 1                                   # attempts: a duplicate is never retried
 
 
 @pytest.mark.parametrize("body", [
@@ -119,12 +121,14 @@ def test_lock_timeout_is_503_and_reads_report_too(client):
         t0 = time.time()
         r = add(client, name="L", email="l@x.com")
         assert r.status_code == 503 and r.get_json()["category"] == "LOCK_CONTENTION"
-        assert 4 < time.time() - t0 < 12                         # the 5s lock_timeout, not a hang
+        assert 6 < time.time() - t0 < 10                         # 3 tries of 2s plus 0.5s and 1s pauses, not a hang
         r = client.get("/api/employees")                         # reads are reported and alerted too
         assert r.status_code == 503
     finally:
         holder.rollback(); holder.close()
     assert [a[0] for a in client.alerts] == ["LOCK_CONTENTION", "LOCK_CONTENTION"]
+    assert [a[9] for a in client.alerts] == [3, 3]                   # the alert says retries didn't help
+    assert client.recoveries == []
     assert client.get("/api/employees").status_code == 200       # and the app recovers
 
 
@@ -190,7 +194,7 @@ def test_next_alert_reports_how_many_were_held_back(client, monkeypatch):
         state["last"] -= 601                                           # the window passes
     add(client, name="Dup", email="ann@x.com")
     assert len(client.alerts) == 2
-    assert client.alerts[1][-1] == 2                                   # held_back: the 2 repeats between the alerts
+    assert client.alerts[1][8] == 2                                    # held_back: the 2 repeats between the alerts
 
 
 def test_different_errors_are_not_grouped_together(client, monkeypatch):
@@ -268,7 +272,7 @@ def webhook(monkeypatch):
 
 def alert_payload():
     return db_app.build_slack_payload("DUPLICATE_DATA", "LOW", True, "DUPLICATE_KEY", "add_employee",
-                                      "duplicate key", "explained", reply_hint=True)
+                                      "duplicate key", "explained", reply_hint=True, resolve_error_id=7)
 
 
 def test_bot_posts_the_alert_and_reports_where(monkeypatch, webhook):
@@ -289,6 +293,7 @@ def test_webhook_takes_over_when_the_bot_fails_and_drops_the_reply_hint(monkeypa
     assert db_app.send_slack_message(alert_payload()) == {"via": "webhook"}
     blocks = webhook[0]["attachments"][0]["blocks"]
     assert blocks and not [b for b in blocks if b.get("block_id") == "reply_hint"]   # nobody would answer a reply
+    assert "'resolve'" not in str(blocks)                                            # nor handle a button click
 
 
 def test_without_a_bot_token_alerts_use_the_webhook(monkeypatch, webhook):
@@ -399,3 +404,178 @@ def test_an_error_from_before_fingerprints_is_not_called_unseen(client, prompt_s
         cur.execute("INSERT INTO error_logs (error_code, error_message, source) VALUES ('X', 'old error', 'test')")
     db_app.answer_bot_question("why?", error_id=1)
     assert "seen 1 time(s)" in prompt_seen["prompt"]
+
+
+
+# --- Automatic retry --------------------------------------------------------------------------
+
+def test_a_lock_that_clears_during_the_retries_recovers_without_an_error(client):
+    holder = psycopg2.connect(TEST_DB)
+    with holder.cursor() as cur:
+        cur.execute("LOCK TABLE employee IN ACCESS EXCLUSIVE MODE")
+    releaser = threading.Timer(2.3, holder.rollback)          # outlasts try 1 (2s), gone before try 2 (2.5s)
+    releaser.start()
+    try:
+        r = add(client, name="Ann", email="ann@x.com")
+    finally:
+        releaser.join(); holder.close()
+    assert r.status_code == 201 and client.alerts == []
+    assert len(client.recoveries) == 1 and client.recoveries[0][3] == 2      # recovered on try 2
+    logged = client.get("/api/errors").get_json()
+    assert logged["errors"][0]["status"] == "recovered" and logged["errors"][0]["attempts"] == 2
+    assert logged["recovered_recent"] == 1 and logged["open_recent"] == 0
+
+
+def flaky_insert(monkeypatch, *failures):
+    """Make the first tries of an insert fail with the given exceptions, then run it for real."""
+    real, left = db_app._insert_employee, list(failures)
+    def insert(conn, data):
+        if left:
+            raise left.pop(0)
+        return real(conn, data)
+    monkeypatch.setattr(db_app, "_insert_employee", insert)
+    monkeypatch.setattr(db_app, "RETRY_PAUSES", (0.01, 0.01))
+
+
+def test_a_dropped_connection_is_retried_on_a_fresh_connection(client, monkeypatch):
+    flaky_insert(monkeypatch, psycopg2.OperationalError("server closed the connection unexpectedly"))
+    assert add(client, name="Ann", email="ann@x.com").status_code == 201
+    assert client.recoveries[0][0] == "CONNECTION_ISSUE" and client.alerts == []
+
+
+def test_a_duplicate_after_a_dropped_connection_means_the_first_try_was_saved(client, monkeypatch):
+    """The connection can drop after the database committed. The retry then hits our own row."""
+    add(client, name="Ann", email="ann@x.com")
+    flaky_insert(monkeypatch, psycopg2.OperationalError("server closed the connection unexpectedly"))
+    assert add(client, name="Ann", email="ann@x.com").status_code == 201
+    assert client.alerts == []
+
+
+def test_recovered_notes_are_grouped_apart_from_failure_alerts(client, monkeypatch):
+    monkeypatch.setattr(db_app, "ALERT_WINDOW_SECONDS", 600)
+    for i in range(2):
+        flaky_insert(monkeypatch, psycopg2.OperationalError("server closed the connection unexpectedly"))
+        add(client, name="P", email=f"p{i}@x.com")
+    assert len(client.recoveries) == 1                                     # the second was counted, not posted
+
+
+# --- Resolving --------------------------------------------------------------------------------
+
+def three_duplicates_two_alerts(client, monkeypatch):
+    """Error #1 gets its own alert; later #2 is alerted and #3 is grouped under it."""
+    monkeypatch.setattr(db_app, "ALERT_WINDOW_SECONDS", 600)
+    monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: [])     # the detail view's lookup: no OpenAI
+    add(client, name="Ann", email="ann@x.com")
+    add(client, name="Dup", email="ann@x.com")
+    for state in db_app._alert_state.values():
+        state["last"] -= 601
+    add(client, name="Dup", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    assert [a[6] for a in client.alerts] == [1, 2]
+
+
+def statuses(client):
+    return {e["id"]: e["status"] for e in client.get("/api/errors").get_json()["errors"]}
+
+
+def test_resolving_covers_the_alert_and_its_grouped_repeats_but_nothing_older(client, monkeypatch):
+    three_duplicates_two_alerts(client, monkeypatch)
+    assert db_app.resolve_alert(2, "U1", "sid", "added an email check") is True
+    assert statuses(client) == {1: "open", 2: "resolved", 3: "resolved"}
+    detail = client.get("/api/errors/3").get_json()
+    assert detail["resolution"]["by"] == "sid" and detail["resolution"]["note"] == "added an email check"
+    assert client.get("/api/errors").get_json()["open_recent"] == 1
+
+
+def test_an_alert_is_resolved_only_once(client, monkeypatch):
+    three_duplicates_two_alerts(client, monkeypatch)
+    assert db_app.resolve_alert(2, "U1", "sid", "first") is True
+    assert db_app.resolve_alert(2, "U2", "bob", "second") is False
+    assert client.get("/api/errors/2").get_json()["resolution"]["by"] == "sid"
+
+
+# --- Remembered fixes -------------------------------------------------------------------------
+
+def capture_alert(monkeypatch, similar=()):
+    seen = {}
+    monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: list(similar))
+    monkeypatch.setattr(db_app, "index_error", lambda text, source: True)
+    monkeypatch.setattr(db_app, "generate_answer", lambda q, c: seen.update(prompt=q, context=c) or "explained")
+    monkeypatch.setattr(db_app, "send_slack_message", lambda payload: seen.update(payload=payload) or {"via": "webhook"})
+    return seen
+
+
+def test_a_new_alert_shows_the_last_fix_and_the_ai_sees_it_masked(client, monkeypatch):
+    three_duplicates_two_alerts(client, monkeypatch)
+    db_app.resolve_alert(2, "U1", "sid", "blocked repeat signups from bob@y.com")
+    add(client, name="Dup", email="ann@x.com")                               # error #4, grouped: alert it by hand
+    seen = capture_alert(monkeypatch)
+    REAL_ANALYZE_AND_ALERT("DUPLICATE_DATA", "LOW", False, "DUPLICATE_KEY", "add_employee",
+                           client.get("/api/errors/4").get_json()["error_message"], 4,
+                           db_app.fingerprint(client.get("/api/errors/4").get_json()["error_message"]))
+    blocks = str(seen["payload"]["attachments"][0]["blocks"])
+    assert "Fixed before" in blocks and "sid" in blocks and "blocked repeat signups" in blocks
+    assert "blocked repeat signups from <email>" in seen["context"] and "bob@y.com" not in seen["context"]
+
+
+def test_fixes_for_similar_errors_reach_the_ai_but_not_the_alert(client, monkeypatch):
+    with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
+        other = 'null value in column "name" violates not-null constraint'
+        cur.execute("INSERT INTO error_logs (error_code, error_message, source, fingerprint) VALUES (%s, %s, %s, %s)",
+                    ("NOT_NULL_VIOLATION", other, "add_employee", db_app.fingerprint(other)))
+    db_app.resolve_alert(1, "U1", "sid", "made name required in the form")
+    seen = capture_alert(monkeypatch, similar=[db_app.normalize_error(other)])
+    REAL_ANALYZE_AND_ALERT("CONSTRAINT_VIOLATION", "MEDIUM", False, "NOT_NULL_VIOLATION", "add_employee",
+                           'null value in column "email" violates not-null constraint', None, "fp-email")
+    assert "made name required in the form" in seen["context"] and "similar" in seen["context"].lower()
+    assert "Fixed before" not in str(seen["payload"])
+
+
+def test_the_bot_answers_with_past_fixes_in_mind(client, monkeypatch, prompt_seen):
+    three_duplicates_two_alerts(client, monkeypatch)
+    db_app.resolve_alert(2, "U1", "sid", "added an email check for ann@x.com")
+    db_app.answer_bot_question("how did we fix this last time?", error_id=3)
+    sent = prompt_seen["prompt"] + prompt_seen["context"]
+    assert "added an email check for <email>" in prompt_seen["context"] and "ann@x.com" not in sent
+
+
+def test_a_duplicate_after_a_dropped_connection_is_still_a_duplicate_if_the_row_is_someone_elses(client, monkeypatch):
+    add(client, name="Alice", email="alice@x.com", department="Eng")
+    flaky_insert(monkeypatch, psycopg2.OperationalError("server closed the connection unexpectedly"))
+    r = add(client, name="Mallory", email="alice@x.com", department="Sales")
+    assert r.status_code == 409 and len(client.alerts) == 1
+
+
+def test_an_error_after_resolving_gets_a_fresh_alert_not_a_hidden_repeat(client, monkeypatch):
+    three_duplicates_two_alerts(client, monkeypatch)
+    db_app.resolve_alert(2, "U1", "sid", "fixed")
+    add(client, name="Dup", email="ann@x.com")                        # within the 10-minute window
+    assert [a[6] for a in client.alerts] == [1, 2, 4]                 # #4 alerted again, not grouped under #2
+
+
+def test_repeats_grouped_under_an_alert_are_linked_to_it(client, monkeypatch):
+    three_duplicates_two_alerts(client, monkeypatch)
+    with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
+        cur.execute("SELECT id, alert_id FROM error_logs ORDER BY id")
+        assert cur.fetchall() == [(1, None), (2, None), (3, 2)]
+
+
+def test_a_failed_reconnect_counts_as_a_failed_try_and_is_still_alerted(client, monkeypatch):
+    monkeypatch.setattr(db_app, "RETRY_PAUSES", (0.01, 0.01))
+    real_get_conn, calls = db_app.get_conn, {"n": 0}
+    def get_conn():
+        calls["n"] += 1
+        if 2 <= calls["n"] <= 4:                                       # the database is gone while retrying
+            raise psycopg2.OperationalError("could not connect to server: Connection refused")
+        return real_get_conn()
+    monkeypatch.setattr(db_app, "get_conn", get_conn)
+    flaky_insert(monkeypatch, psycopg2.OperationalError("server closed the connection unexpectedly"))
+    r = add(client, name="Ann", email="ann@x.com")
+    assert r.status_code == 503 and client.alerts and client.alerts[0][0] == "CONNECTION_ISSUE"
+    assert client.alerts[0][9] == 3
+
+
+def test_bot_answers_even_if_past_fixes_cannot_be_loaded(client, prompt_seen, monkeypatch):
+    def broken(*a):
+        raise RuntimeError("relation resolutions does not exist")
+    monkeypatch.setattr(db_app, "fixes_context", broken)
+    assert db_app.answer_bot_question("what broke today?") == "the answer"

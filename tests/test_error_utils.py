@@ -1,11 +1,12 @@
 import pytest
 from psycopg2 import errorcodes
-from error_utils import categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint
+from error_utils import build_recovered_payload, mark_resolved, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint
 
 
 @pytest.mark.parametrize("pgcode,expected", [
-    (errorcodes.UNIQUE_VIOLATION, ("DUPLICATE_DATA", "LOW", True)),
-    (errorcodes.LOCK_NOT_AVAILABLE, ("LOCK_CONTENTION", "MEDIUM", False)),
+    (errorcodes.UNIQUE_VIOLATION, ("DUPLICATE_DATA", "LOW", False)),       # a retry fails the same way
+    (errorcodes.LOCK_NOT_AVAILABLE, ("LOCK_CONTENTION", "MEDIUM", True)),   # "auto-fixable" = retried automatically
+    (errorcodes.DEADLOCK_DETECTED, ("LOCK_CONTENTION", "MEDIUM", True)),
     (errorcodes.NOT_NULL_VIOLATION, ("CONSTRAINT_VIOLATION", "MEDIUM", False)),
     (errorcodes.INSUFFICIENT_PRIVILEGE, ("PERMISSION_ERROR", "HIGH", False)),
     (errorcodes.TOO_MANY_CONNECTIONS, ("RESOURCE_EXHAUSTION", "HIGH", False)),
@@ -121,3 +122,58 @@ class TestSlackPayload:
         assert "reply_hint" not in str(self.build())
         hint = self.build(reply_hint=True)["attachments"][0]["blocks"][1]
         assert hint["block_id"] == "reply_hint" and "Reply in this thread" in hint["elements"][0]["text"]
+
+
+class TestRetryAndResolveMessages:
+    def build(self, **kw):
+        args = dict(category="LOCK_CONTENTION", severity="MEDIUM", auto_fixable=True, error_code="LOCK_NOT_AVAILABLE",
+                    source="add_employee", error_msg="lock timeout", explanation="x", dashboard_link="http://x/?error=7")
+        args.update(kw)
+        return build_slack_payload(**args)
+
+    def texts(self, payload):
+        return str(payload["attachments"][0]["blocks"])
+
+    def test_a_failed_retry_says_so_near_the_top(self):
+        blocks = self.build(attempts=3)["attachments"][0]["blocks"]
+        assert "Retried 2× automatically" in str(blocks[1]) and "still failing" in str(blocks[1])
+        assert "Retried" not in self.texts(self.build())                     # a single try says nothing
+
+    def test_past_fixes_are_shown(self):
+        p = self.build(fixed_before=[("Nov 28", "Siddhanta", "added email check <before> insert"), ("Nov 2", "Ann", "")])
+        text = self.texts(p)
+        assert "Fixed before" in text and "added email check &lt;before&gt; insert" in text and "Siddhanta" in text
+        assert "Ann" in text                                                    # resolved without a note still counts
+
+    def test_resolve_button_carries_the_error_id(self):
+        actions = self.build(resolve_error_id=7)["attachments"][0]["blocks"][-1]["elements"]
+        resolve = [a for a in actions if a.get("action_id") == "resolve"]
+        assert resolve and resolve[0]["value"] == "7"
+        assert "resolve" not in self.texts(self.build())                       # no id, no button (e.g. webhook-only)
+
+    def test_marking_resolved_turns_it_green_and_removes_the_button(self):
+        original = self.build(resolve_error_id=7)["attachments"]
+        done = mark_resolved(original, "<@U1>", "added a <retry>")
+        blocks = done[0]["blocks"]
+        assert done[0]["color"] == "#2EB67D"
+        assert "Resolved" in str(blocks[1]) and "<@U1>" in str(blocks[1]) and "added a &lt;retry&gt;" in str(blocks[1])
+        assert "'resolve'" not in str(blocks) and "Open in dashboard" in str(blocks)   # other buttons stay
+        assert original[0]["color"] != "#2EB67D"                                         # input untouched
+
+    def test_marking_resolved_twice_shows_one_resolved_line(self):
+        once = mark_resolved(self.build(resolve_error_id=7)["attachments"], "<@U1>", "")
+        twice = mark_resolved(once, "<@U2>", "")
+        assert str(twice[0]["blocks"]).count("block_id': 'resolved'") == 1
+
+    def test_recovered_note_is_short_and_has_no_analysis_or_buttons(self):
+        p = build_recovered_payload("LOCK_CONTENTION", "add_employee", "LOCK_NOT_AVAILABLE", attempts=3,
+                                    waited_seconds=5.4, error_msg="Table lock detected <x>", held_back=4)
+        assert p["text"].startswith("🩹 Recovered automatically") and "Lock Contention" in p["text"]
+        text = str(p["attachments"][0]["blocks"])
+        assert "try 3 of 3" in text and "5.4s" in text and "&lt;x&gt;" in text and "4 more" in text
+        assert "actions" not in text and "Analysis" not in text
+
+    def test_recovered_note_counts_against_the_tries_allowed(self):
+        p = build_recovered_payload("CONNECTION_ISSUE", "get_employees", "CONNECTION_FAILURE", attempts=2,
+                                    waited_seconds=0.6, error_msg="connection reset", max_attempts=3)
+        assert "try 2 of 3" in str(p["attachments"][0]["blocks"])

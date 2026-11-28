@@ -3,6 +3,7 @@ from werkzeug.exceptions import HTTPException, abort
 import psycopg2
 from psycopg2 import errorcodes, pool
 import psycopg2.extras
+import psycopg2.errors
 import requests
 from slack_sdk import WebClient
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
@@ -19,7 +20,8 @@ from contextlib import contextmanager
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from error_utils import categorize_error, normalize_error, slack_escape, markdown_to_slack, clip_for_slack, fingerprint, build_slack_payload
+from error_utils import (categorize_error, normalize_error, slack_escape, markdown_to_slack, clip_for_slack, fingerprint,
+                         build_slack_payload, build_recovered_payload)
 
 # Port 5000 is taken by AirPlay Receiver on macOS, so default to 5001.
 PORT = int(os.getenv("PORT", "5001"))
@@ -84,12 +86,22 @@ def slack_permalink(channel, ts):
         return None
 
 def _without_reply_hint(payload):
-    """A webhook post has no bot behind it, so "reply in this thread" would go unanswered."""
+    """A webhook post has no bot behind it, so "reply in this thread" would go unanswered and
+    a Resolved click would reach nobody: drop both."""
     if "attachments" not in payload:
         return payload
-    return {**payload, "attachments": [
-        {**a, "blocks": [b for b in a.get("blocks", []) if b.get("block_id") != "reply_hint"]}
-        for a in payload["attachments"]]}
+    def keep(blocks):
+        out = []
+        for b in blocks:
+            if b.get("block_id") == "reply_hint":
+                continue
+            if b.get("type") == "actions":
+                b = {**b, "elements": [e for e in b.get("elements", []) if e.get("action_id") != "resolve"]}
+                if not b["elements"]:
+                    continue
+            out.append(b)
+        return out
+    return {**payload, "attachments": [{**a, "blocks": keep(a.get("blocks", []))} for a in payload["attachments"]]}
 
 def _post_to_webhook(payload) -> bool:
     """Post with a timeout, one retry on a network error or 5xx/429, and a check of the
@@ -229,8 +241,9 @@ def get_category_specific_prompt(category: str, error_msg: str):
 POOL_SIZE = 10
 
 def _build_pool():
-    # lock_timeout is a per-connection setting, so pass it at connect time.
-    kwargs = {"options": "-c lock_timeout=5000"}
+    # lock_timeout is a per-connection setting, so pass it at connect time. 2s per try, with up to
+    # 3 tries (see run_with_retry), keeps the worst case near 7.5s.
+    kwargs = {"options": "-c lock_timeout=2000"}
     db_url = os.getenv("DATABASE_URL")
     if db_url:
         # Normalize SQLAlchemy-style URL to psycopg2-compatible
@@ -258,6 +271,21 @@ def init_schema():
             for col in ("slack_channel", "slack_ts", "slack_permalink"):
                 cur.execute(f"ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS {col} TEXT;")
             cur.execute("CREATE INDEX IF NOT EXISTS error_logs_slack_ts_idx ON error_logs (slack_ts);")
+            # Automatic retries: how many tries the request took, and whether one of them worked
+            cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 1;")
+            cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS recovered BOOLEAN NOT NULL DEFAULT FALSE;")
+            # A repeat held back by alert grouping points at the error whose alert covers it
+            cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS alert_id INTEGER;")
+            cur.execute("""CREATE TABLE IF NOT EXISTS resolutions (
+                               id SERIAL PRIMARY KEY,
+                               alert_error_id INTEGER NOT NULL,   -- the error whose alert was resolved
+                               fingerprint TEXT,                  -- which kind of error, for "fixed before" lookups
+                               resolved_by TEXT,                  -- Slack user id
+                               resolved_by_name TEXT,
+                               note TEXT NOT NULL DEFAULT '',     -- "What fixed it?"
+                               resolved_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);""")
+            cur.execute("CREATE INDEX IF NOT EXISTS resolutions_fingerprint_idx ON resolutions (fingerprint);")
+            cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS resolution_id INTEGER REFERENCES resolutions(id);")
         conn.commit()
     except Exception as e:
         conn.rollback()
@@ -301,10 +329,43 @@ def link_alert(error_id: int, channel: str, ts: str):
         cur.execute("UPDATE error_logs SET slack_channel = %s, slack_ts = %s WHERE id = %s", (channel, ts, error_id))
         conn.commit()
 
+def resolve_alert(error_id: int, user_id: str, user_name: str, note: str) -> bool:
+    """Resolve the alert for `error_id`: that error plus the repeats grouped under its alert,
+    nothing older. Returns False if it was already resolved (or doesn't exist)."""
+    with pooled_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT fingerprint, resolution_id FROM error_logs WHERE id = %s FOR UPDATE;", (error_id,))
+        row = cur.fetchone()
+        if not row or row[1] is not None:
+            return False
+        cur.execute("INSERT INTO resolutions (alert_error_id, fingerprint, resolved_by, resolved_by_name, note) "
+                    "VALUES (%s, %s, %s, %s, %s) RETURNING id;", (error_id, row[0], user_id, user_name, note or ""))
+        resolution_id = cur.fetchone()[0]
+        cur.execute("UPDATE error_logs SET resolution_id = %s WHERE (id = %s OR alert_id = %s) AND resolution_id IS NULL "
+                    "AND NOT recovered;", (resolution_id, error_id, error_id))
+        conn.commit()
+    # A recurrence after this must not hide under the resolved alert: it gets a fresh one
+    if row[0]:
+        forget_alert_group(row[0])
+    return True
+
+def error_status(row) -> str:
+    """recovered (a retry fixed it), resolved (someone did), or open."""
+    return "recovered" if row['recovered'] else "resolved" if row['resolution_id'] else "open"
+
 def save_alert_permalink(error_id: int, permalink: str):
     with pooled_conn() as conn, conn.cursor() as cur:
         cur.execute("UPDATE error_logs SET slack_permalink = %s WHERE id = %s", (permalink, error_id))
         conn.commit()
+
+def discard_conn():
+    """Throw away this request's connection (it may be broken); the next get_conn() opens a fresh one."""
+    conn = g.pop("db", None)
+    if conn is None:
+        return
+    try:
+        db_pool.putconn(conn, close=True)
+    finally:
+        _pool_slots.release()
 
 def get_conn():
     if "db" not in g:
@@ -428,25 +489,34 @@ SLACK_BREVITY_NOTE = (
 # alerted once per window; the next alert reports how many were held back. State
 # is in memory, so a restart starts a fresh window. 0 disables grouping.
 ALERT_WINDOW_SECONDS = int(os.getenv("ALERT_WINDOW_SECONDS", "600"))
-_alert_state = {}   # fingerprint -> {"last": monotonic time of last alert, "suppressed": count since}
+# Recovered notes and failure alerts are grouped under separate keys, so a stream of
+# recoveries can't hold back the first real failure.
+_alert_state = {}   # group key -> {"last": monotonic time, "suppressed": count since, "alert_id": error id}
 _alert_state_lock = threading.Lock()
 
-def claim_alert_slot(fp: str):
-    """(send_now, suppressed_since_last_alert). A False means this repeat was counted and held back."""
+def claim_alert_slot(key: str, error_id=None):
+    """(send_now, suppressed_since_last_alert, alert_id). When send_now is True, `error_id` becomes
+    the error this group's alert belongs to. When False, this repeat was counted and held back,
+    and alert_id is the error whose alert covers it."""
     if ALERT_WINDOW_SECONDS <= 0:
-        return True, 0
+        return True, 0, None
     now = time.monotonic()
     with _alert_state_lock:
-        state = _alert_state.get(fp)
+        state = _alert_state.get(key)
         if state and now - state["last"] < ALERT_WINDOW_SECONDS:
             state["suppressed"] += 1
-            return False, 0
+            return False, 0, state.get("alert_id")
         held_back = state["suppressed"] if state else 0
-        _alert_state[fp] = {"last": now, "suppressed": 0}
+        _alert_state[key] = {"last": now, "suppressed": 0, "alert_id": error_id}
         if len(_alert_state) > 1000:   # drop expired entries so this can't grow forever
-            for key in [k for k, v in _alert_state.items() if now - v["last"] >= ALERT_WINDOW_SECONDS]:
-                del _alert_state[key]
-        return True, held_back
+            for k in [k for k, v in _alert_state.items() if now - v["last"] >= ALERT_WINDOW_SECONDS]:
+                del _alert_state[k]
+        return True, held_back, None
+
+def forget_alert_group(key: str):
+    """End grouping for `key`, so its next occurrence is alerted afresh (used once it is resolved)."""
+    with _alert_state_lock:
+        _alert_state.pop(key, None)
 
 def slack_time(dt):
     """Slack renders this in each viewer's own timezone."""
@@ -455,11 +525,36 @@ def slack_time(dt):
 # The LLM + Slack steps take seconds, so they run off the request thread.
 _alert_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="alert")
 
+def past_fixes(fingerprints, limit=3) -> list:
+    """Earlier resolutions of these kinds of error, newest first: dicts with at, by, note, fingerprint."""
+    fps = [f for f in dict.fromkeys(fingerprints) if f]
+    if not fps:
+        return []
+    rows = db_fetch("SELECT resolved_at, resolved_by_name, note, fingerprint FROM resolutions "
+                    "WHERE fingerprint = ANY(%s) ORDER BY resolved_at DESC, id DESC LIMIT %s;", (fps, limit))
+    return [{"at": at, "by": by or "someone", "note": note or "", "fingerprint": fp} for at, by, note, fp in rows]
+
+def fixes_context(fp, similar_texts) -> tuple:
+    """(fixes for this same error, prompt text describing them and fixes for similar errors).
+    Notes are written by people, so they are masked like everything else sent to OpenAI."""
+    same = past_fixes([fp]) if fp else []
+    by_fp = {fingerprint(t): t for t in similar_texts}
+    by_fp.pop(fp, None)
+    similar = [f for f in past_fixes(list(by_fp), limit=5) if f["note"]]
+    lines = []
+    if same:
+        lines.append("Fixes that worked when this exact error happened before (start from these):")
+        lines += [f"- {f['at']:%Y-%m-%d}: {normalize_error(f['note']) or '(resolved, no note left)'}" for f in same]
+    if similar:
+        lines.append("Fixes that worked for similar errors:")
+        lines += [f"- for \"{by_fp[f['fingerprint']].splitlines()[0][:150]}\": {normalize_error(f['note'])}" for f in similar]
+    return same, "\n".join(lines)
+
 def _analyze_and_alert(category, severity, auto_fixable, error_code, source, error_msg,
-                       error_id=None, fp=None, held_back=0):
+                       error_id=None, fp=None, held_back=0, attempts=1):
     try:
         safe_msg = normalize_error(error_msg)   # no emails / row values sent to OpenAI or stored
-        context, history_lines = "", []
+        context, history_lines, same_fixes = "", [], []
         try:
             count, first_seen = db_fetch("SELECT count(*), min(created_at) FROM error_logs WHERE fingerprint = %s", (fp,))[0]
             if count > 1:
@@ -484,6 +579,12 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
                     history_lines.append(f"🔎 *Similar past error:* `{slack_escape(text[:90])}` (seen {n}×, last {slack_time(last)})")
             except Exception as e:
                 print("Could not describe similar errors:", e)
+            try:
+                same_fixes, fix_text = fixes_context(fp, similar)
+                if fix_text:
+                    context = f"{fix_text}\n\n{context}" if context else fix_text
+            except Exception as e:
+                print("Could not load past fixes:", e)
             index_error(safe_msg, source)
             explanation = clip_for_slack(markdown_to_slack(
                 generate_answer(get_category_specific_prompt(category, safe_msg) + SLACK_BREVITY_NOTE, context)))
@@ -496,6 +597,9 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
             history_lines=history_lines,
             dashboard_link=f"{APP_URL}/{suffix}",
             reply_hint=bool(error_id),          # a reply can only be matched to a logged error
+            attempts=attempts,
+            fixed_before=[(f"{f['at']:%b %d}", f["by"], f["note"]) for f in same_fixes],
+            resolve_error_id=error_id,          # dropped again if the webhook ends up posting it
         ))
         if post and post["via"] == "bot" and error_id:
             # Link the thread first: a reply can arrive within a second of the alert appearing.
@@ -507,20 +611,13 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
     except Exception as e:   # never let a background failure vanish silently
         print("Alert pipeline failed:", e)
 
-def handle_error_intelligently(error_msg: str, error_code: str, source: str = "unknown", pgcode: str = None,
-                               wait: bool = False, error_id: int = None):
-    """Classify the error (instant, rule-based) and queue the explanation + Slack alert,
-    unless the same error was already alerted within the grouping window.
-    Pass wait=True to block until the alert has been sent (used by tests)."""
-    category, severity, auto_fixable = categorize_error(error_msg, error_code, pgcode)
-    fp = fingerprint(error_msg)
-    send, held_back = claim_alert_slot(fp)
-    if send:
-        future = _alert_executor.submit(_analyze_and_alert, category, severity, auto_fixable, error_code,
-                                        source, error_msg, error_id, fp, held_back)
-        if wait:
-            future.result()
-    return category, severity, auto_fixable
+def _post_recovered(category, source, error_code, attempts, waited_seconds, error_msg, held_back=0):
+    """The short note for an automatic retry that worked: no LLM call, so it costs nothing."""
+    try:
+        send_slack_message(build_recovered_payload(category, source, error_code, attempts, waited_seconds,
+                                                   error_msg, held_back, max_attempts=MAX_ATTEMPTS))
+    except Exception as e:
+        print("Recovered note failed:", e)
 
 # Short, stable names for the error_logs.error_code column. Anything else is named
 # after its SQLSTATE (e.g. NOT_NULL_VIOLATION), or UNEXPECTED_EXCEPTION without one.
@@ -539,15 +636,9 @@ RESPONSE_BY_CATEGORY = {
     "PERMISSION_ERROR": (500, "Database permission error. Logged in error_logs."),
 }
 
-def report_db_error(e: Exception, source: str, action: str):
-    """Log a database error, classify it, queue the Slack alert and build the API response.
-    `action` is a phrase such as "inserting employee (...)" used in lock messages."""
-    conn = get_conn()
-    try:
-        conn.rollback()
-    except Exception:
-        pass   # connection already closed; logging below will fail and be reported
-
+def describe_db_error(e: Exception, action: str):
+    """(error_code, error_msg, pgcode) for a database exception. `action` is a phrase such as
+    "inserting employee (...)", used to say what was waiting when a lock timed out."""
     pgcode = getattr(e, "pgcode", None)
     error_code = ERROR_CODE_OVERRIDES.get(pgcode)
     if not error_code and pgcode:
@@ -556,34 +647,119 @@ def report_db_error(e: Exception, source: str, action: str):
         except KeyError:
             pass
     error_code = error_code or "UNEXPECTED_EXCEPTION"
-
     if pgcode == errorcodes.LOCK_NOT_AVAILABLE:
         # str(e) includes Postgres's truncated "LINE 1: ..." echo of the statement; use the primary message.
         primary = e.diag.message_primary or str(e).splitlines()[0]
-        error_msg = f"Table lock detected while {action}: {primary}"
-    else:
-        error_msg = str(e)
+        return error_code, f"Table lock detected while {action}: {primary}", pgcode
+    return error_code, str(e), pgcode
 
-    category, severity, auto_fixable = categorize_error(error_msg, error_code, pgcode)
-    error_id = None
+def _log_error(error_code, error_msg, source, severity, pgcode, attempts=1, recovered=False):
+    """Insert one error_logs row with this request's connection; returns its id, or None if the
+    database itself can't take it (the alert still goes out)."""
     try:
-        with conn.cursor() as cur:    # Log the error in the error_logs table
+        conn = get_conn()
+    except Exception as e:
+        print("Could not reach the database to log an error:", e)
+        return None
+    try:
+        with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO error_logs (error_code, error_message, source, severity, pgcode, fingerprint) "
-                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id;",
-                (error_code, error_msg, source, severity, pgcode, fingerprint(error_msg)))
+                "INSERT INTO error_logs (error_code, error_message, source, severity, pgcode, fingerprint, "
+                "attempts, recovered) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id;",
+                (error_code, error_msg, source, severity, pgcode, fingerprint(error_msg), attempts, recovered))
             error_id = cur.fetchone()[0]
         conn.commit()
-    except Exception as log_err:   # e.g. the database itself is down: still alert
+        return error_id
+    except Exception as log_err:   # e.g. the database itself is down
         print("Could not write to error_logs:", log_err)
         try:
             conn.rollback()
         except Exception:
             pass
+        return None
 
-    handle_error_intelligently(error_msg, error_code, source, pgcode=pgcode, error_id=error_id)
+def _link_to_alert(error_id, alert_id):
+    """Point a held-back repeat at the error whose alert covers it, so resolving that alert covers it too."""
+    if error_id is None or alert_id is None:
+        return
+    try:
+        conn = get_conn()
+        with conn.cursor() as cur:
+            cur.execute("UPDATE error_logs SET alert_id = %s WHERE id = %s;", (alert_id, error_id))
+        conn.commit()
+    except Exception as e:
+        print("Could not link a repeat to its alert:", e)
+
+def record_error(error_code, error_msg, pgcode, source, attempts=1):
+    """A request failed for good: log it, queue the alert (unless grouped) and build the API response."""
+    category, severity, auto_fixable = categorize_error(error_msg, error_code, pgcode)
+    fp = fingerprint(error_msg)
+    # Log first, then claim with the id, so the group knows its alert's id the moment it exists
+    error_id = _log_error(error_code, error_msg, source, severity, pgcode, attempts=attempts)
+    send, held_back, group_alert = claim_alert_slot(fp, error_id)
+    if not send:
+        _link_to_alert(error_id, group_alert)
+    else:
+        _alert_executor.submit(_analyze_and_alert, category, severity, auto_fixable, error_code,
+                               source, error_msg, error_id, fp, held_back, attempts)
     status, message = RESPONSE_BY_CATEGORY.get(category, (500, "Unexpected error. Logged in error_logs."))
     return jsonify({"error": message, "category": category, "severity": severity}), status
+
+def record_recovery(error_code, error_msg, pgcode, source, attempts, waited_seconds):
+    """A retry worked: log the error that was overcome and queue the short recovered note."""
+    category, severity, _ = categorize_error(error_msg, error_code, pgcode)
+    key = fingerprint(error_msg) + ":recovered"
+    error_id = _log_error(error_code, error_msg, source, severity, pgcode, attempts=attempts, recovered=True)
+    send, held_back, group_alert = claim_alert_slot(key, error_id)
+    if not send:
+        _link_to_alert(error_id, group_alert)
+    else:
+        _alert_executor.submit(_post_recovered, category, source, error_code, attempts, waited_seconds,
+                               error_msg, held_back)
+
+def report_db_error(e: Exception, source: str, action: str, attempts: int = 1):
+    """Log a database error, queue its alert and build the API response."""
+    try:
+        get_conn().rollback()
+    except Exception:
+        discard_conn()   # the connection is broken; logging gets a fresh one
+    return record_error(*describe_db_error(e, action), source, attempts=attempts)
+
+# Automatic retry for temporary errors (categorize_error's auto_fixable: lock and connection
+# errors). With a 2s lock wait per try, the worst case is 2 + 0.5 + 2 + 1 + 2 ≈ 7.5s.
+MAX_ATTEMPTS = 3
+RETRY_PAUSES = (0.5, 1.0)
+
+def run_with_retry(operation, source: str, action: str):
+    """Run operation(conn, after_lost_connection) for this request, retrying temporary errors.
+    Returns (result, None) on success, or (None, error_response) when it failed for good.
+    A success after failed tries is logged as recovered and announced with a short note."""
+    started, first_failure, lost_connection = time.monotonic(), None, False
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        conn = None
+        try:
+            conn = get_conn()                        # a reconnect can fail too: that's a failed try
+            result = operation(conn, lost_connection)
+        except psycopg2.Error as e:
+            error_code, error_msg, pgcode = describe_db_error(e, action)
+            category, _, retryable = categorize_error(error_msg, error_code, pgcode)
+            if conn is None or category == "CONNECTION_ISSUE" or conn.closed:
+                discard_conn()                       # retry on a fresh connection, not the broken one
+                lost_connection = True
+            else:
+                try:
+                    conn.rollback()
+                except psycopg2.Error:               # broken in a way the message didn't reveal
+                    discard_conn()
+                    lost_connection = True
+            first_failure = first_failure or (error_code, error_msg, pgcode)
+            if retryable and attempt < MAX_ATTEMPTS:
+                time.sleep(RETRY_PAUSES[attempt - 1])
+                continue
+            return None, record_error(error_code, error_msg, pgcode, source, attempts=attempt)
+        if attempt > 1:
+            record_recovery(*first_failure, source, attempt, time.monotonic() - started)
+        return result, None
 
 # ---------------------------------------------------------------------------
 # Routes
@@ -622,7 +798,7 @@ def answer_bot_question(question: str, error_id: int = None, history=()) -> str:
     OpenAI only ever sees masked text: error messages go through normalize_error, the
     question and the history too (emails and quoted values masked), and employee rows are not included."""
     with pooled_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-        focus, search_for = "", normalize_error(question)
+        focus, search_for, focus_fp = "", normalize_error(question), None
         if error_id is not None:
             cur.execute("SELECT * FROM error_logs WHERE id = %s;", (error_id,))
             row = cur.fetchone()
@@ -631,7 +807,7 @@ def answer_bot_question(question: str, error_id: int = None, history=()) -> str:
             category, severity, _ = categorize_error(row['error_message'], row['error_code'], row['pgcode'])
             cur.execute("SELECT count(*) FROM error_logs WHERE fingerprint = %s;", (row['fingerprint'],))
             seen = max(cur.fetchone()[0], 1)        # rows from before fingerprints existed match nothing
-            search_for = normalize_error(row['error_message'])
+            search_for, focus_fp = normalize_error(row['error_message']), row['fingerprint']
             focus = (f"The question is about error #{row['id']}: {category}, severity {severity}, code {row['error_code']}, "
                      f"from {row['source']} at {row['created_at']:%Y-%m-%d %H:%M}, seen {seen} time(s).\n"
                      f"Error message: {search_for}\n")
@@ -654,7 +830,14 @@ def answer_bot_question(question: str, error_id: int = None, history=()) -> str:
             f"{t['role'].capitalize()}: {normalize_error(t['content'])[:1500]}\n" for t in turns[-MAX_HISTORY_TURNS:])
     prompt += f"\nUser question: {normalize_error(question)}"
     # Similar past errors, found by the error itself when there is one (closer than the question's wording)
-    return generate_answer(prompt, "\n\n".join(retrieve_docs(search_for)))
+    similar = retrieve_docs(search_for)
+    try:
+        _, fix_text = fixes_context(focus_fp, similar)   # what your team did last time, masked
+    except Exception as e:
+        print("Could not load past fixes for an answer:", e)
+        fix_text = ""
+    context = "\n\n".join(([fix_text] if fix_text else []) + similar)
+    return generate_answer(prompt, context)
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -684,15 +867,24 @@ def validate_employee(data):
             problems["email"] = "is not a valid email address"
     return (clean, None) if not problems else (None, problems)
 
+def _list_employees(conn, after_lost_connection=False):
+    with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+        cur.execute("SELECT * FROM employee ORDER BY id;")
+        return [dict(r) for r in cur.fetchall()]
+
+def _insert_employee(conn, data):
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO employee (name, email, department) VALUES (%s, %s, %s);",
+                    (data["name"], data["email"], data["department"]))
+    conn.commit()
+
 @app.route('/employees', methods=['GET'])
 def get_employees():    # view records of all employees
     try:
-        with get_conn().cursor(cursor_factory=psycopg2.extras.DictCursor) as cur: # use DictCursor to get rows as dictionaries
-            cur.execute("SELECT * FROM employee ORDER BY id;")
-            rows = cur.fetchall()
-            return jsonify([dict(r) for r in rows]), 200   #successfully return the rows as a list of dictionaries
-    except Exception as e:
+        rows, failure = run_with_retry(_list_employees, "get_employees", "listing employees")
+    except Exception as e:   # not a database error (e.g. the pool itself): still logged and alerted
         return report_db_error(e, "get_employees", "listing employees")
+    return failure or (jsonify(rows), 200)
 
 @app.route('/add-employee', methods=['POST'])
 def add_employee():  # add a new employee to the database
@@ -701,19 +893,27 @@ def add_employee():  # add a new employee to the database
         detail = "; ".join(p if f == "body" else f"{f} {p}" for f, p in problems.items())
         return jsonify({"error": f"Invalid input: {detail}", "fields": problems}), 400
 
-    conn = get_conn()
+    def insert(conn, after_lost_connection):
+        try:
+            _insert_employee(conn, data)
+        except psycopg2.errors.UniqueViolation:
+            # The connection can drop after the database committed the first try. The retry then
+            # collides with that same row: if the row holding this email is exactly what this request
+            # sent, it was saved. Otherwise the email belongs to someone else: a real duplicate.
+            if not after_lost_connection:
+                raise
+            conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute("SELECT name, department FROM employee WHERE email = %s;", (data["email"],))
+                if cur.fetchone() != (data["name"], data["department"]):
+                    raise
+
+    action = f"inserting employee (name={data['name']!r}, email={data['email']!r}, department={data['department']!r})"
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO employee (name, email, department) VALUES (%s, %s, %s);",
-                (data["name"], data["email"], data["department"])
-            )
-        conn.commit()
-        return jsonify({"message": "Employee added ✅"}), 201   # Created successfully
+        _, failure = run_with_retry(insert, "add_employee", action)
     except Exception as e:
-        return report_db_error(
-            e, "add_employee",
-            f"inserting employee (name={data['name']!r}, email={data['email']!r}, department={data['department']!r})")
+        return report_db_error(e, "add_employee", action)
+    return failure or (jsonify({"message": "Employee added ✅"}), 201)   # Created successfully
 
 # API aliases used by the new frontend (keeps legacy routes too)
 @app.route('/api/employees', methods=['GET'])
@@ -734,7 +934,8 @@ def api_get_errors():
             total = cur.fetchone()['total']
 
             cur.execute("""
-                SELECT id, error_code, error_message, source, created_at, pgcode, fingerprint
+                SELECT id, error_code, error_message, source, created_at, pgcode, fingerprint,
+                       attempts, recovered, resolution_id
                 FROM error_logs
                 ORDER BY id DESC
                 LIMIT %s;
@@ -747,15 +948,15 @@ def api_get_errors():
         return jsonify({"error": f"Failed to fetch errors: {e}"}), 500
 
     errors = []
-    high_count = 0
-    auto_fixable_count = 0
+    high_count = open_count = recovered_count = 0
     for row in rows:
         # Same inputs as at alert time (including the stored SQLSTATE), so the dashboard matches Slack
         category, severity, auto_fixable = categorize_error(row['error_message'], row['error_code'], row['pgcode'])
         if severity == "HIGH":
             high_count += 1
-        if auto_fixable:
-            auto_fixable_count += 1
+        status = error_status(row)
+        open_count += status == "open"
+        recovered_count += status == "recovered"
         errors.append({
             "id": row['id'],
             "error_code": row['error_code'],
@@ -766,12 +967,15 @@ def api_get_errors():
             "severity": severity,
             "auto_fixable": auto_fixable,
             "occurrences": occurrences.get(row['fingerprint'], 1),
+            "status": status,
+            "attempts": row['attempts'],
         })
     return jsonify({
         "errors": errors,
         "total": total,
         "high_severity_recent": high_count,
-        "auto_fixable_recent": auto_fixable_count,
+        "open_recent": open_count,
+        "recovered_recent": recovered_count,
     }), 200
 
 @app.route('/api/errors/<int:error_id>', methods=['GET'])
@@ -794,6 +998,11 @@ def api_get_error(error_id):
                             "ORDER BY id DESC LIMIT 1;", (row['fingerprint'],))
                 found = cur.fetchone()
                 slack_url = found['slack_permalink'] if found else None
+            resolution = None
+            if row['resolution_id']:
+                cur.execute("SELECT resolved_by_name, note, resolved_at FROM resolutions WHERE id = %s;", (row['resolution_id'],))
+                r = cur.fetchone()
+                resolution = {"by": r['resolved_by_name'], "note": r['note'], "at": r['resolved_at'].isoformat()}
     except Exception as e:
         return jsonify({"error": f"Failed to fetch error: {e}"}), 500
 
@@ -821,6 +1030,7 @@ def api_get_error(error_id):
         "last_seen": stats['last'].isoformat() if stats else row['created_at'].isoformat(),
         "similar": similar,
         "slack_url": slack_url,                  # the alert's thread; None for webhook-only alerts
+        "status": error_status(row), "attempts": row['attempts'], "resolution": resolution,
     }), 200
 
 def start_slack_bot():
@@ -830,7 +1040,7 @@ def start_slack_bot():
         return
     try:
         import slack_bot
-        slack_bot.start(SLACK_BOT_TOKEN, SLACK_APP_TOKEN, answer_bot_question, find_alert_error)
+        slack_bot.start(SLACK_BOT_TOKEN, SLACK_APP_TOKEN, answer_bot_question, find_alert_error, resolve_alert)
     except Exception as e:
         print("⚠️  Could not connect @SelfHeal to Slack:", e)
 

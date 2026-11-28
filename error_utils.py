@@ -22,15 +22,17 @@ def markdown_to_slack(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
 
 # Maps PostgreSQL's standardized SQLSTATE codes to (category, severity,
-# auto_fixable). SQLSTATE is unambiguous and version/locale-independent,
+# auto_fixable). auto_fixable means "temporary, so the app retries it
+# automatically": lock and connection errors. A duplicate or a bad query fails
+# the same way every time, so retrying it would only delay the error. SQLSTATE is unambiguous and version/locale-independent,
 # unlike matching keywords in the free-text error message — e.g. a lock
 # timeout's message contains both "lock" and "timeout", which previously
 # caused it to be misclassified as CONNECTION_ISSUE depending on which
 # keyword check happened to run first.
 SQLSTATE_CATEGORY_MAP = {
-    errorcodes.UNIQUE_VIOLATION: ("DUPLICATE_DATA", "LOW", True),
-    errorcodes.LOCK_NOT_AVAILABLE: ("LOCK_CONTENTION", "MEDIUM", False),
-    errorcodes.DEADLOCK_DETECTED: ("LOCK_CONTENTION", "MEDIUM", False),
+    errorcodes.UNIQUE_VIOLATION: ("DUPLICATE_DATA", "LOW", False),
+    errorcodes.LOCK_NOT_AVAILABLE: ("LOCK_CONTENTION", "MEDIUM", True),
+    errorcodes.DEADLOCK_DETECTED: ("LOCK_CONTENTION", "MEDIUM", True),
     errorcodes.INSUFFICIENT_PRIVILEGE: ("PERMISSION_ERROR", "HIGH", False),
     errorcodes.INVALID_AUTHORIZATION_SPECIFICATION: ("PERMISSION_ERROR", "HIGH", False),
     errorcodes.SYNTAX_ERROR: ("QUERY_SYNTAX", "MEDIUM", False),
@@ -64,9 +66,9 @@ def categorize_error(error_msg: str, error_code: str = "UNKNOWN", pgcode: str = 
     # Fallback pattern matching — ordered so specific, less ambiguous terms
     # (lock, deadlock) are checked before generic ones (connection).
     if has("duplicate key", "unique constraint"):
-        return "DUPLICATE_DATA", "LOW", True
+        return "DUPLICATE_DATA", "LOW", False
     elif has("lock", "deadlock"):
-        return "LOCK_CONTENTION", "MEDIUM", False
+        return "LOCK_CONTENTION", "MEDIUM", True
     elif has("permission", "access denied", "insufficient privilege"):
         return "PERMISSION_ERROR", "HIGH", False
     elif has("syntax", "malformed"):
@@ -131,14 +133,27 @@ SEVERITY_STYLE = {   # emoji, attachment bar colour
     "HIGH": ("🔴", "#D92D20"),
 }
 
+RESOLVED_COLOR = "#2EB67D"
+
+def _context(text, block_id=None):
+    block = {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
+    if block_id:
+        block["block_id"] = block_id
+    return block
+
 def build_slack_payload(category, severity, auto_fixable, error_code, source, error_msg,
-                        explanation, history_lines=(), dashboard_link=None, reply_hint=False) -> dict:
+                        explanation, history_lines=(), dashboard_link=None, reply_hint=False,
+                        attempts=1, fixed_before=(), resolve_error_id=None) -> dict:
     """The alert as a Slack Block Kit message (for the bot or a plain incoming webhook).
 
     `text` is the fallback shown in notifications and by clients without blocks.
     The coloured bar comes from putting the blocks inside an attachment. `reply_hint`
     adds a line inviting replies; it carries block_id "reply_hint" so a webhook post,
-    which no bot answers, can drop it."""
+    which no bot answers, can drop it.
+
+    `attempts` > 1 says the automatic retries didn't help. `fixed_before` holds
+    (when, who, note) for earlier resolutions of this same error, shown so the reader
+    starts from what worked last time. `resolve_error_id` adds the Resolved button."""
     emoji, color = SEVERITY_STYLE.get(severity, ("⚠️", "#888888"))
     title = category.replace("_", " ").title()
     summary = slack_escape(error_msg.strip().splitlines()[0])[:140] if error_msg.strip() else ""
@@ -147,6 +162,9 @@ def build_slack_payload(category, severity, auto_fixable, error_code, source, er
         {"type": "header", "text": {"type": "plain_text", "text": f"{emoji} {title} · {severity}", "emoji": True}},
         *([{"type": "context", "block_id": "reply_hint", "elements": [
             {"type": "mrkdwn", "text": "💬 *Reply in this thread* to ask questions about this error"}]}] if reply_hint else []),
+        *([_context(f"🔁 *Retried {attempts - 1}× automatically*: still failing")] if attempts > 1 else []),
+        *[_context(f"✅ *Fixed before* ({slack_escape(when)}, {slack_escape(who)})"
+                   + (f": “{slack_escape(note)}”" if note else "")) for when, who, note in fixed_before],
         {"type": "section", "fields": [
             {"type": "mrkdwn", "text": f"*Source*\n`{source}`"},
             {"type": "mrkdwn", "text": f"*Error code*\n`{error_code}`"},
@@ -160,12 +178,50 @@ def build_slack_payload(category, severity, auto_fixable, error_code, source, er
     blocks.append({"type": "divider"})
     blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Analysis*\n{explanation[:2800]}"}})
 
+    buttons = []
+    if resolve_error_id is not None:
+        buttons.append({"type": "button", "action_id": "resolve", "value": str(resolve_error_id), "style": "primary",
+                        "text": {"type": "plain_text", "text": "✅ Resolved", "emoji": True}})
     if dashboard_link:
-        blocks.append({"type": "actions", "elements": [
-            {"type": "button", "text": {"type": "plain_text", "text": "📊 Open in dashboard", "emoji": True},
-             "url": dashboard_link}]})
+        buttons.append({"type": "button", "action_id": "open_dashboard", "url": dashboard_link,
+                        "text": {"type": "plain_text", "text": "📊 Open in dashboard", "emoji": True}})
+    if buttons:
+        blocks.append({"type": "actions", "elements": buttons})
 
     return {
         "text": f"{emoji} {severity}: {title}: {summary}",
         "attachments": [{"color": color, "blocks": blocks}],
     }
+
+
+def mark_resolved(attachments, who: str, note: str) -> list:
+    """The alert's attachments after it is resolved: a green bar, a "Resolved by" line under
+    the title, and no Resolved button. `who` is Slack markup such as <@U123>. Returns a copy."""
+    line = f"✅ *Resolved* by {who}" + (f" · “{slack_escape(note)}”" if note else "")
+    out = []
+    for a in attachments:
+        blocks = [b for b in a.get("blocks", []) if b.get("block_id") != "resolved"]
+        kept = []
+        for b in blocks:
+            if b.get("type") == "actions":
+                b = {**b, "elements": [e for e in b.get("elements", []) if e.get("action_id") != "resolve"]}
+                if not b["elements"]:
+                    continue
+            kept.append(b)
+        out.append({**a, "color": RESOLVED_COLOR, "blocks": kept[:1] + [_context(line, "resolved")] + kept[1:]})
+    return out
+
+
+def build_recovered_payload(category, source, error_code, attempts, waited_seconds, error_msg, held_back=0,
+                            max_attempts=3) -> dict:
+    """The short note posted when an automatic retry worked. No LLM analysis and no buttons:
+    nothing failed for the user, but the team should know the database was struggling."""
+    title = category.replace("_", " ").title()
+    first_line = slack_escape((error_msg.strip().splitlines() or [""])[0])[:200]
+    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text":
+        f"*🩹 Recovered automatically* · {title}\n`{source}` hit `{error_code}` and succeeded on "
+        f"try {attempts} of {max_attempts} (after {waited_seconds:.1f}s).\n_{first_line}_"}}]
+    if held_back:
+        blocks.append(_context(f"…and {held_back} more recover{'ies' if held_back != 1 else 'y'} held back since the last note"))
+    return {"text": f"🩹 Recovered automatically · {title} · {source}",
+            "attachments": [{"color": "#8A8F98", "blocks": blocks}]}

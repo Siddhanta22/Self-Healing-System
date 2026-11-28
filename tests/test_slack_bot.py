@@ -17,9 +17,16 @@ class FakeClient:
         self.posts.append({"channel": channel, "text": text, "thread_ts": thread_ts, "ts": ts})
         return {"ok": True, "channel": channel, "ts": ts}
 
-    def chat_update(self, channel, ts, text):
-        self.updates.append({"channel": channel, "ts": ts, "text": text})
+    def chat_update(self, channel, ts, text, attachments=None):
+        self.updates.append({"channel": channel, "ts": ts, "text": text, "attachments": attachments})
         return {"ok": True}
+
+    def views_open(self, trigger_id, view):
+        self.views = getattr(self, "views", []) + [{"trigger_id": trigger_id, "view": view}]
+        return {"ok": True}
+
+    def conversations_history(self, channel, latest, inclusive, limit):
+        return {"messages": [m for m in getattr(self, "history", []) if m["ts"] == latest]}
 
     def conversations_replies(self, channel, ts, limit=50):
         return {"messages": self.replies}
@@ -63,7 +70,7 @@ def test_reply_under_an_alert_is_answered_about_that_error_in_the_thread():
     placeholder = bot.client.posts[0]
     assert placeholder["thread_ts"] == ALERT_TS and "Looking into it" in placeholder["text"]
     assert bot.client.updates == [{"channel": CHANNEL, "ts": placeholder["ts"],
-                                   "text": "*Cause:* the email already exists."}]   # Markdown converted for Slack
+                                   "text": "*Cause:* the email already exists.", "attachments": None}]   # Markdown converted for Slack
 
 
 def test_mention_in_the_channel_is_a_general_question_answered_in_a_new_thread():
@@ -233,3 +240,73 @@ def test_a_thread_the_bot_never_joined_stays_quiet():
     bot = make_bot(client)
     bot.handle_event({**reply("pizza", ts="301.000"), "thread_ts": "300.000"}, "Ev1")
     assert bot.calls == [] and bot.client.posts == []
+
+
+
+# --- The Resolved button -------------------------------------------------------------------
+
+import json
+from error_utils import build_slack_payload
+
+
+def alert_message():
+    payload = build_slack_payload("DUPLICATE_DATA", "LOW", False, "DUPLICATE_KEY", "add_employee", "dup",
+                                  "explained", resolve_error_id=7, dashboard_link="http://x/?error=7")
+    return {"ts": ALERT_TS, "text": payload["text"], "attachments": payload["attachments"]}
+
+
+def make_resolver_bot(result=True):
+    client = FakeClient()
+    client.history = [alert_message()]
+    resolved = []
+    bot = SelfHealBot(client, BOT, lambda q, e, h: "", lambda ch, ts: None, executor=SyncExecutor(),
+                      resolve_fn=lambda error_id, user_id, user_name, note: resolved.append(
+                          (error_id, user_id, user_name, note)) or result)
+    bot.resolved = resolved
+    return bot
+
+
+def submitted_view(bot, note):
+    bot.open_resolve("trig-1", "7", CHANNEL, ALERT_TS)
+    view = bot.client.views[0]["view"]
+    return {**view, "state": {"values": {"note": {"note": {"type": "plain_text_input", "value": note}}}}}
+
+
+def test_clicking_resolved_opens_a_popup_with_an_optional_note():
+    bot = make_resolver_bot()
+    bot.open_resolve("trig-1", "7", CHANNEL, ALERT_TS)
+    opened = bot.client.views[0]
+    assert opened["trigger_id"] == "trig-1" and opened["view"]["callback_id"] == "resolve_modal"
+    assert json.loads(opened["view"]["private_metadata"]) == {"error_id": 7, "channel": CHANNEL, "ts": ALERT_TS}
+    note_input = opened["view"]["blocks"][0]
+    assert note_input["optional"] is True and "What fixed it" in note_input["label"]["text"]
+
+
+def test_submitting_saves_the_fix_updates_the_alert_and_tells_the_thread():
+    bot = make_resolver_bot()
+    bot.submit_resolve(submitted_view(bot, "added an email check"), {"id": "U1", "name": "sid"})
+    assert bot.resolved == [(7, "U1", "sid", "added an email check")]
+    update = bot.client.updates[0]
+    assert update["ts"] == ALERT_TS and update["attachments"][0]["color"] == "#2EB67D"
+    assert "'resolve'" not in str(update["attachments"]) and "added an email check" in str(update["attachments"])
+    reply = bot.client.posts[-1]
+    assert reply["thread_ts"] == ALERT_TS and "<@U1>" in reply["text"] and "added an email check" in reply["text"]
+
+
+def test_a_note_is_optional():
+    bot = make_resolver_bot()
+    bot.submit_resolve(submitted_view(bot, None), {"id": "U1", "name": "sid"})
+    assert bot.resolved == [(7, "U1", "sid", "")] and bot.client.updates
+
+
+def test_an_alert_already_resolved_is_left_alone():
+    bot = make_resolver_bot(result=False)
+    bot.submit_resolve(submitted_view(bot, "again"), {"id": "U2", "name": "bob"})
+    assert bot.client.updates == [] and bot.client.posts == []
+
+
+def test_resolving_without_a_resolve_function_does_nothing_instead_of_crashing():
+    bot = make_resolver_bot()
+    bot.resolve_fn = None
+    bot.submit_resolve(submitted_view(bot, "x"), {"id": "U1", "name": "sid"})
+    assert bot.client.updates == [] and "isn't available" in bot.client.posts[-1]["text"]

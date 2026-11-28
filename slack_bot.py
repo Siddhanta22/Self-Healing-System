@@ -10,13 +10,14 @@ Slack sends events down it, and the replies go back through the Web API, so no
 public URL is needed. `SelfHealBot` holds the rules and is tested with a fake client;
 `start()` wires it to the real connection.
 """
+import json
 import re
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 
-from error_utils import clip_for_slack, markdown_to_slack
+from error_utils import clip_for_slack, markdown_to_slack, mark_resolved, slack_escape
 
 PLACEHOLDER = "🔎 Looking into it…"
 HELP_TEXT = ("Reply under an alert to ask about that error, or mention me with a question, "
@@ -30,11 +31,12 @@ ANSWERED_SUBTYPES = {None, "thread_broadcast", "file_share"}
 
 class SelfHealBot:
     def __init__(self, client, bot_user_id, answer_fn, find_error_fn, executor=None,
-                 max_per_minute=5, history_turns=6, clock=time.monotonic):
+                 max_per_minute=5, history_turns=6, clock=time.monotonic, resolve_fn=None):
         """answer_fn(question, error_id, history) -> Markdown answer.
-        find_error_fn(channel, thread_ts) -> the error_logs id of the alert that started the thread, or None."""
+        find_error_fn(channel, thread_ts) -> the error_logs id of the alert that started the thread, or None.
+        resolve_fn(error_id, user_id, user_name, note) -> True if it was resolved now, False if it already was."""
         self.client, self.bot_user_id = client, bot_user_id
-        self.answer_fn, self.find_error_fn = answer_fn, find_error_fn
+        self.answer_fn, self.find_error_fn, self.resolve_fn = answer_fn, find_error_fn, resolve_fn
         self.executor = executor or ThreadPoolExecutor(max_workers=4, thread_name_prefix="slackbot")
         self.max_per_minute, self.history_turns, self.clock = max_per_minute, history_turns, clock
         self._mention = re.compile(rf"<@{re.escape(bot_user_id)}>\s*")
@@ -132,6 +134,45 @@ class SelfHealBot:
             self._joined.add((channel, thread_ts))
         return True
 
+    # -- the Resolved button --------------------------------------------------------------
+    def open_resolve(self, trigger_id, error_id, channel, message_ts):
+        """Clicking ✅ Resolved: open the popup. Slack gives only 3 seconds to use trigger_id."""
+        self.client.views_open(trigger_id=trigger_id, view={
+            "type": "modal", "callback_id": "resolve_modal",
+            "private_metadata": json.dumps({"error_id": int(error_id), "channel": channel, "ts": message_ts}),
+            "title": {"type": "plain_text", "text": "Mark as resolved"},
+            "submit": {"type": "plain_text", "text": "Resolve"},
+            "close": {"type": "plain_text", "text": "Cancel"},
+            "blocks": [{"type": "input", "block_id": "note", "optional": True,
+                        "label": {"type": "plain_text", "text": "What fixed it?"},
+                        "hint": {"type": "plain_text", "text": "Saved with the error, and used when it or a similar error happens again."},
+                        "element": {"type": "plain_text_input", "action_id": "note", "multiline": True,
+                                    "placeholder": {"type": "plain_text", "text": "e.g. added an email check before insert"}}}],
+        })
+
+    def submit_resolve(self, view, user):
+        """The popup was submitted: save the resolution, mark the alert, tell the thread."""
+        meta = json.loads(view["private_metadata"])
+        note = (view["state"]["values"]["note"]["note"].get("value") or "").strip()
+        name = user.get("name") or user.get("username") or user["id"]
+        if self.resolve_fn is None:
+            self.client.chat_postMessage(channel=meta["channel"], thread_ts=meta["ts"],
+                                         text="⚠️ Resolving isn't available right now; nothing was changed.")
+            return
+        if not self.resolve_fn(meta["error_id"], user["id"], name, note):
+            return                                  # someone resolved it first; the alert already says so
+        channel, ts = meta["channel"], meta["ts"]
+        who = f"<@{user['id']}>"
+        try:
+            found = self.client.conversations_history(channel=channel, latest=ts, inclusive=True, limit=1)["messages"]
+            if found and found[0].get("attachments"):
+                self.client.chat_update(channel=channel, ts=ts, text=found[0].get("text", ""),
+                                        attachments=mark_resolved(found[0]["attachments"], who, note))
+        except Exception as e:
+            print("Could not mark the alert resolved in Slack:", e)
+        text = f"✅ Resolved by {who}" + (f": {slack_escape(note)}" if note else "")
+        self.client.chat_postMessage(channel=channel, thread_ts=ts, text=text)
+
     # -- guards ---------------------------------------------------------------------------
     def _already_seen(self, event_id):
         if not event_id:
@@ -156,13 +197,13 @@ class SelfHealBot:
             return True
 
 
-def start(bot_token, app_token, answer_fn, find_error_fn):
+def start(bot_token, app_token, answer_fn, find_error_fn, resolve_fn=None):
     """Connect to Slack over Socket Mode in the background. Returns the handler."""
     from slack_bolt import App
     from slack_bolt.adapter.socket_mode import SocketModeHandler
 
     app = App(token=bot_token)
-    bot = SelfHealBot(app.client, app.client.auth_test()["user_id"], answer_fn, find_error_fn)
+    bot = SelfHealBot(app.client, app.client.auth_test()["user_id"], answer_fn, find_error_fn, resolve_fn=resolve_fn)
 
     @app.event("message")
     def on_message(event, body):
@@ -171,6 +212,20 @@ def start(bot_token, app_token, answer_fn, find_error_fn):
     @app.event("app_mention")
     def on_mention(event, body):
         bot.handle_event(event, body.get("event_id"))
+
+    @app.action("resolve")
+    def on_resolve_click(ack, body):
+        ack()
+        bot.open_resolve(body["trigger_id"], body["actions"][0]["value"], body["channel"]["id"], body["message"]["ts"])
+
+    @app.action("open_dashboard")
+    def on_dashboard_click(ack):
+        ack()                                       # a link button; Slack still expects an acknowledgement
+
+    @app.view("resolve_modal")
+    def on_resolve_submit(ack, body, view):
+        ack()
+        bot.submit_resolve(view, body["user"])
 
     handler = SocketModeHandler(app, app_token)
     handler.connect()       # non-blocking: Flask keeps the main thread

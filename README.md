@@ -32,9 +32,11 @@ Self-Heal doesn't replace the engineer, and it doesn't apply fixes on its own. I
 
 - **Catches the error** at the moment it happens and stores it in an `error_logs` table with its code, message and source.
 - **Classifies it** into one of seven categories with a severity (LOW, MEDIUM, HIGH). This uses fixed rules, not the LLM, so the label is always the same for the same error.
+- **Heals temporary failures by itself.** Lock timeouts, deadlocks and dropped connections are retried automatically: up to 3 tries, waiting at most 2 seconds for a lock each time, with 0.5s and 1s pauses (about 7.5s in the worst case). If a retry works, the user never sees an error and Slack gets a short 🩹 "Recovered automatically" note, with no LLM call. If every try fails, the alert says "Retried 2× automatically: still failing". Errors that would fail the same way again, such as a duplicate email, are not retried.
 - **Looks up similar past errors** using vector search, so the explanation can build on what has already been seen.
 - **Explains it and suggests a fix** using an OpenAI chat model (`gpt-4o-mini` by default), with a prompt written for that category of error.
 - **Posts the result to Slack** as the @SelfHeal bot. Repeats of the same error within 10 minutes are counted, not re-alerted.
+- **Remembers how errors were fixed.** Each alert has a ✅ **Resolved** button. It asks "What fixed it?" (optional), marks the alert's error and the repeats grouped under it as resolved, turns the alert green and says so in its thread. When the same error happens again, the new alert shows "✅ Fixed before (Nov 28, Siddhanta): …", and the LLM is given that fix, and fixes for similar errors, as context for its analysis and its answers.
 - **Answers follow-up questions in Slack.** Reply in an alert's thread and @SelfHeal answers about that error, keeping track of the conversation so far. Mention it anywhere ("@SelfHeal what failed most today?") for a general question. Once it has answered in a thread, follow-ups there need no @mention. Answers are short unless you ask for more.
 - **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, filters by severity and category, repeat counts, a detail view for each error (full message, how often it has happened, similar past errors), and toast messages for new errors. Each error links to its Slack thread ("Open in Slack"), so the overview and the conversation are one click apart.
 
@@ -60,14 +62,16 @@ Adding another source, such as application exceptions or a terminal or log strea
 Self-Heal  APP
 🟠 Lock Contention · MEDIUM
 💬 Reply in this thread to ask questions about this error
+🔁 Retried 2× automatically: still failing
+✅ Fixed before (Nov 21, Siddhanta): "killed a long-running report query"
 Source: add_employee          Error code: LOCK_NOT_AVAILABLE
-Auto-fixable: No              Severity: Medium
+Auto-fixable: Yes             Severity: Medium
 What happened:
   Table lock detected while inserting employee (...): canceling statement due to lock timeout
 🔁 Seen 3× since Nov 28 14:02
 Analysis:
   • <likely cause> • <how to find the blocking session> • <fix>
-[📊 Open in dashboard]
+[✅ Resolved] [📊 Open in dashboard]
 
    └ Engineer:  how do I find which session is holding the lock?
    └ Self-Heal: Run SELECT pid, query FROM pg_stat_activity WHERE ... 
@@ -87,13 +91,16 @@ graph LR
     B --> H[Embed and store in FAISS]
 ```
 
+**Retry first.** A lock or connection error is retried in the same request (on a fresh connection for connection errors). Only when every try fails does the error go through the steps below. A success after a failed try is logged as `recovered` and gets the short note instead. If a connection drops after the database had already saved a row, the retry hits that same row as a duplicate; that is treated as a success.
+
 1. **Catch and log.** Flask route handlers catch the exception. The error goes into the `error_logs` table.
 2. **Classify.** PostgreSQL attaches a standard five-character SQLSTATE code to every error (for example `23505` for a duplicate key, `55P03` for a lock timeout). The code is looked up in a table to get the category and severity. If an error has no code, a fallback matches whole words in the message.
 3. **Build the prompt.** Each category has its own prompt, such as "You are a database expert specializing in data integrity", so a lock error and a permissions error get different advice.
 4. **Find similar past errors.** The error text, with email addresses and quoted values masked, is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. This lookup happens *before* the new error is stored, so an error is never matched against itself. Matches are kept only if their squared L2 distance is 0.5 or less. In testing, the same error with different values scored 0.0, closely related errors 0.3 to 0.4, different errors on the same table 0.6 and up, and unrelated text 1.9 and up. If nothing passes, the LLM answers from its own knowledge.
 5. **Explain.** The error and any matching past errors go to the chat model through a LangChain pipeline, with a prompt that asks for a short Slack-sized answer.
 6. **Alert.** The answer is converted from Markdown to Slack formatting and posted by the @SelfHeal bot. Where it was posted is saved on the error's row. If the bot can't post (no token, or a Slack API failure), the incoming webhook posts the alert instead, so it isn't lost; replies to that one aren't answered. Steps 4 to 6 run in a background thread, so the request that hit the error gets its response immediately. The error is then added to FAISS (once per distinct error), so the next similar error has more to draw on.
-7. **Answer follow-ups.** The bot keeps a connection open to Slack (Socket Mode, so no public URL is needed). A reply in an alert's thread is matched to its error through the saved message ID. In any other thread the bot answers only if it was mentioned or has already answered there, so a conversation continues without repeating the mention. The bot posts "Looking into it…", builds a prompt from the error, the thread so far, the database schema and recent errors, and replaces the placeholder with the answer. It ignores its own messages, edits and other threads, answers an event Slack resends only once, and lets each person ask 5 questions a minute.
+7. **Answer follow-ups.** The bot keeps a connection open to Slack (Socket Mode, so no public URL is needed). A reply in an alert's thread is matched to its error through the saved message ID. In any other thread the bot answers only if it was mentioned or has already answered there, so a conversation continues without repeating the mention. The bot posts "Looking into it…", builds a prompt from the error, the thread so far, the database schema, recent errors and past fixes, and replaces the placeholder with the answer. It ignores its own messages, edits and other threads, answers an event Slack resends only once, and lets each person ask 5 questions a minute.
+8. **Resolve.** The Resolved button opens a popup; on submit the resolution (who, when, the note) is saved in a `resolutions` table and linked to the alert's error and the repeats grouped under it. Older occurrences, which had their own alerts, are not touched. The alert is updated in place and the thread is told. Past resolutions are looked up by the error's fingerprint (same error) and through the similar errors found in step 4, and their notes, masked, go into the LLM's context.
 
 OpenAI only sees masked text: error messages, questions and thread history have emails and quoted values replaced, and no employee rows are sent. The Slack alert itself shows the original error, so the engineer can see which value conflicted.
 
@@ -182,10 +189,11 @@ At [api.slack.com/apps](https://api.slack.com/apps), create an app (or open your
 
 1. **Socket Mode:** turn it on and generate an app-level token with the `connections:write` scope. That's `SLACK_APP_TOKEN`.
 2. **OAuth & Permissions → Bot Token Scopes:** add `chat:write`, `app_mentions:read` and `channels:history` (`groups:history` too for a private channel).
-3. **Event Subscriptions:** turn on, and under *Subscribe to bot events* add `app_mention` and `message.channels` (for a private channel, also `message.groups`).
-4. **App Home / Basic Information:** name it Self-Heal, with username `selfheal`.
-5. **Install App:** install (or reinstall) to the workspace and copy the Bot User OAuth Token. That's `SLACK_BOT_TOKEN`.
-6. In the alerts channel, run `/invite @Self-Heal`.
+3. **Interactivity & Shortcuts:** turn on (no Request URL is needed with Socket Mode). The Resolved button and its popup don't work without it.
+4. **Event Subscriptions:** turn on, and under *Subscribe to bot events* add `app_mention` and `message.channels` (for a private channel, also `message.groups`).
+5. **App Home / Basic Information:** name it Self-Heal, with username `selfheal`.
+6. **Install App:** install (or reinstall) to the workspace and copy the Bot User OAuth Token. That's `SLACK_BOT_TOKEN`.
+7. In the alerts channel, run `/invite @Self-Heal`.
 
 ### 3. Install and start
 
@@ -204,7 +212,8 @@ The app runs on port 5001 (set `PORT` in `.env` to change it). It avoids 5000 be
 ### 5. Trigger an error
 
 - **Duplicate key:** add an employee, then add another with the same email.
-- **Lock timeout:** in `psql`, run `BEGIN; LOCK TABLE employee IN ACCESS EXCLUSIVE MODE;` and leave the transaction open. Then add an employee from the dashboard. After 5 seconds the insert times out and an alert is posted. Run `ROLLBACK;` to release the lock.
+- **Lock timeout:** in `psql`, run `BEGIN; LOCK TABLE employee IN ACCESS EXCLUSIVE MODE;` and leave the transaction open. Then add an employee from the dashboard. After about 7.5 seconds (3 tries) the insert gives up and an alert says it was retried. Run `ROLLBACK;` to release the lock.
+- **Automatic recovery:** do the same, but run `ROLLBACK;` within 2–3 seconds of clicking Add. A retry succeeds, the employee is added, and Slack gets a 🩹 "Recovered automatically" note.
 
 ## Tests
 
@@ -215,7 +224,7 @@ createdb self_healing_test             # a throwaway database: its tables are em
 TEST_DATABASE_URL=postgresql://localhost/self_healing_test python3 -m pytest
 ```
 
-The integration tests cover the employee endpoints, duplicate and lock errors, 40 simultaneous requests (a regression test for lost writes), index lookup, posting alerts by bot or webhook, linking alerts to their errors, and what the bot sends to OpenAI. The unit tests cover the bot's message handling (which messages it answers or ignores, thread history, repeated events, rate limits) with a fake Slack client. OpenAI and Slack are never called.
+The integration tests cover the employee endpoints, duplicate and lock errors, 40 simultaneous requests (a regression test for lost writes), index lookup, posting alerts by bot or webhook, linking alerts to their errors, what the bot sends to OpenAI, automatic retries (a lock that clears mid-retry, one that never does, dropped connections), resolving an alert and its grouped repeats, and past fixes reaching new alerts and answers masked. The unit tests cover the bot's message handling (which messages it answers or ignores, thread history, repeated events, rate limits) and the Resolved button and popup with a fake Slack client. OpenAI and Slack are never called.
 
 ## Project layout
 
@@ -240,18 +249,20 @@ The integration tests cover the employee endpoints, duplicate and lock errors, 4
 - The LLM's answer is not checked before it goes to Slack. A confident but wrong fix is possible, which is why nothing is applied automatically.
 - Alert grouping is kept in memory, so a restart starts a new 10-minute window.
 - The add-employee and list-employees paths are wired into error handling. Of the seven categories, duplicate-data, lock, and not-null constraint errors have been tested end to end.
-- The dashboard loads the 100 most recent errors. Its filters and its "High Severity" and "Auto-fixable" counts cover those, not the whole table.
+- The dashboard loads the 100 most recent errors. Its filters and its "High Severity", "Open" and "Recovered" counts cover those, not the whole table.
 - The bot reads a thread's last 6 messages as context; anything earlier in a long thread is not used.
-- `auto_fixable` is a label shown in the alert. No code acts on it yet.
+- Only the add-employee and list-employees paths are retried; other code would need to use `run_with_retry` too.
+- A resolution can't be undone yet. If the fix didn't work, the next alert for that error shows "Fixed before", which makes it visible.
+- While the database is locked, a request waits up to about 7.5 seconds before failing (it was 5 seconds before retries).
 
 ## Future scope
 
 **Slack bot**
-- **Buttons on alerts:** Retry (runs the safe recovery for auto-fixable errors), Resolved (records the fix that worked, so similar errors are answered with it), Mute for an hour.
+- **More alert buttons:** Mute for an hour, and Reopen for a resolution made by mistake.
 - **Slash commands** such as `/selfheal top` and `/selfheal status`, and a daily digest of errors.
 
 **Fixes**
-- **Tiered auto-recovery.** Mechanical fixes, such as retrying a transient connection error, would run automatically. Fixes written by the LLM would be opened as a pull request for a human to review. Sensitive categories, such as permissions, would stay notify-only.
+- **LLM-written fixes as pull requests.** Temporary errors already recover by themselves (see automatic retry). The next tier: fixes written by the LLM would be opened as a pull request for a human to review. Sensitive categories, such as permissions, would stay notify-only.
 - **Check the LLM's output** before posting, for example confirming that suggested SQL parses.
 
 **Coverage**
