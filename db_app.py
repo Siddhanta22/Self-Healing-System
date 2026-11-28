@@ -4,6 +4,7 @@ import psycopg2
 from psycopg2 import errorcodes, pool
 import psycopg2.extras
 import requests
+from slack_sdk import WebClient
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_core.documents import Document
 from langchain_community.vectorstores import FAISS
@@ -14,23 +15,34 @@ load_dotenv()   # populates os.environ["OPENAI_API_KEY"] from .env
 import os
 import re
 import threading
+from contextlib import contextmanager
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from error_utils import categorize_error, normalize_error, slack_escape, markdown_to_slack, clip_for_slack, fingerprint, build_slack_payload
-from sql_guard import validate_readonly_query
 
 # Port 5000 is taken by AirPlay Receiver on macOS, so default to 5001.
 PORT = int(os.getenv("PORT", "5001"))
-CHATBOT_URL = os.getenv("CHATBOT_URL", f"http://127.0.0.1:{PORT}/chat")
-SLACK_WEBHOOK = os.environ["SLACK_WEBHOOK"]
+# Where the dashboard is reached, for the "Open in dashboard" button. CHATBOT_URL is the old name.
+APP_URL = (os.getenv("APP_URL") or os.getenv("CHATBOT_URL", "").removesuffix("/chat")
+           or f"http://127.0.0.1:{PORT}").rstrip("/")
+
+# Slack: the @SelfHeal bot posts alerts (so people can reply in their threads) and the
+# incoming webhook is the backup. At least one of the two must be configured.
+SLACK_BOT_TOKEN = os.getenv("SLACK_BOT_TOKEN", "")      # xoxb-...
+SLACK_APP_TOKEN = os.getenv("SLACK_APP_TOKEN", "")      # xapp-..., for Socket Mode
+SLACK_CHANNEL = os.getenv("SLACK_CHANNEL", "")          # channel name or ID the bot posts alerts to
+SLACK_WEBHOOK = os.getenv("SLACK_WEBHOOK", "")
+if not SLACK_WEBHOOK and not (SLACK_BOT_TOKEN and SLACK_CHANNEL):
+    raise RuntimeError("Set SLACK_BOT_TOKEN and SLACK_CHANNEL (the bot), SLACK_WEBHOOK (the backup), or both.")
+slack_client = WebClient(token=SLACK_BOT_TOKEN) if SLACK_BOT_TOKEN and SLACK_CHANNEL else None
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
 OPENAI_CHAT_MODEL = os.environ.get("OPENAI_CHAT_MODEL", "gpt-4o-mini")
 
 app = Flask(__name__)
 
-# The dashboard and chatbot are served by this app, so no cross-origin access is
-# needed. Open CORS would let any website you visit call /api/db-query on
+# The dashboard is served by this app, so no cross-origin access is
+# needed. Open CORS would let any website you visit read the error log API on
 # localhost. Set CORS_ORIGINS=https://a.example,https://b.example to allow specific origins.
 if os.getenv("CORS_ORIGINS"):
     from flask_cors import CORS
@@ -45,13 +57,45 @@ def json_errors_for_api(e):
         return jsonify({"error": e.description or e.name}), e.code
     return e
 
-def send_slack_message(message) -> bool:   # Function to send messages to Slack
-    """`message` is plain text or a ready Slack payload (dict with blocks)."""
+def send_slack_message(message):
+    """Post an alert. `message` is plain text or a ready Slack payload (dict with blocks).
+
+    The bot posts it when configured, so replies in its thread reach @SelfHeal; if that fails
+    (no token, expired token, Slack API trouble) the webhook posts it instead, so the alert
+    isn't lost. Returns {"via": "bot", "channel", "ts"}, {"via": "webhook"}, or None when
+    neither got through."""
     payload = message if isinstance(message, dict) else {"text": message}
-    preview = payload.get("text", "")
-    """Post to the webhook with a timeout, one retry on a network error or 5xx/429, and
-    a check of the response (Slack replies 200 "ok" on success; a bad webhook returns 4xx)."""
-    print("📣 Sending to Slack…", preview[:200].replace("\n", " "))
+    print("📣 Sending to Slack…", payload.get("text", "")[:200].replace("\n", " "))
+    if slack_client:
+        try:
+            r = slack_client.chat_postMessage(channel=SLACK_CHANNEL, text=payload.get("text", ""),
+                                              attachments=payload.get("attachments"))
+            return {"via": "bot", "channel": r["channel"], "ts": r["ts"]}
+        except Exception as e:
+            print("Bot could not post the alert; falling back to the webhook:", e)
+    return {"via": "webhook"} if _post_to_webhook(_without_reply_hint(payload)) else None
+
+def slack_permalink(channel, ts):
+    """The https link to a bot message (for the dashboard's "Open in Slack"), or None."""
+    try:
+        return slack_client.chat_getPermalink(channel=channel, message_ts=ts)["permalink"]
+    except Exception as e:
+        print("Could not get the alert's Slack link:", e)
+        return None
+
+def _without_reply_hint(payload):
+    """A webhook post has no bot behind it, so "reply in this thread" would go unanswered."""
+    if "attachments" not in payload:
+        return payload
+    return {**payload, "attachments": [
+        {**a, "blocks": [b for b in a.get("blocks", []) if b.get("block_id") != "reply_hint"]}
+        for a in payload["attachments"]]}
+
+def _post_to_webhook(payload) -> bool:
+    """Post with a timeout, one retry on a network error or 5xx/429, and a check of the
+    response (Slack replies 200 "ok" on success; a bad webhook returns 4xx)."""
+    if not SLACK_WEBHOOK:
+        return False
     for attempt in (1, 2):
         try:
             r = requests.post(SLACK_WEBHOOK, json=payload, timeout=10)
@@ -210,6 +254,10 @@ def init_schema():
             cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS pgcode TEXT;")
             cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS fingerprint TEXT;")
             cur.execute("CREATE INDEX IF NOT EXISTS error_logs_fingerprint_idx ON error_logs (fingerprint);")
+            # Where the bot posted the alert: thread replies are matched back to the error by these
+            for col in ("slack_channel", "slack_ts", "slack_permalink"):
+                cur.execute(f"ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS {col} TEXT;")
+            cur.execute("CREATE INDEX IF NOT EXISTS error_logs_slack_ts_idx ON error_logs (slack_ts);")
         conn.commit()
     except Exception as e:
         conn.rollback()
@@ -219,21 +267,44 @@ def init_schema():
 
 init_schema()
 
-def db_fetch(sql, params=()):
-    """Run one read query outside a request (used by the background alert thread)."""
+@contextmanager
+def pooled_conn():
+    """A pooled connection outside a Flask request (alert and Slack bot threads).
+    Anything not committed is rolled back when the block ends."""
     if not _pool_slots.acquire(timeout=10):
         raise RuntimeError("database pool busy")
     conn = db_pool.getconn()
     try:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-            return cur.fetchall()
+        yield conn
     finally:
         try:
             conn.rollback()
         finally:
             db_pool.putconn(conn, close=bool(conn.closed))
             _pool_slots.release()
+
+def db_fetch(sql, params=()):
+    """Run one read query outside a request."""
+    with pooled_conn() as conn, conn.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+def find_alert_error(channel: str, thread_ts: str):
+    """The error whose bot alert started this Slack thread, or None."""
+    rows = db_fetch("SELECT id FROM error_logs WHERE slack_channel = %s AND slack_ts = %s ORDER BY id DESC LIMIT 1",
+                    (channel, thread_ts))
+    return rows[0][0] if rows else None
+
+def link_alert(error_id: int, channel: str, ts: str):
+    """Remember where the bot posted an error's alert, so replies in its thread find the error."""
+    with pooled_conn() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE error_logs SET slack_channel = %s, slack_ts = %s WHERE id = %s", (channel, ts, error_id))
+        conn.commit()
+
+def save_alert_permalink(error_id: int, permalink: str):
+    with pooled_conn() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE error_logs SET slack_permalink = %s WHERE id = %s", (permalink, error_id))
+        conn.commit()
 
 def get_conn():
     if "db" not in g:
@@ -419,14 +490,20 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
         except Exception as e:
             print("Error analysis failed:", e)
 
-        base_url = CHATBOT_URL[:-len("/chat")] if CHATBOT_URL.endswith("/chat") else CHATBOT_URL
         suffix = f"?error={error_id}" if error_id else ""
-        send_slack_message(build_slack_payload(
+        post = send_slack_message(build_slack_payload(
             category, severity, auto_fixable, error_code, source, error_msg, explanation,
             history_lines=history_lines,
-            chat_link=f"{CHATBOT_URL}{suffix}",
-            dashboard_link=f"{base_url}/{suffix}",
+            dashboard_link=f"{APP_URL}/{suffix}",
+            reply_hint=bool(error_id),          # a reply can only be matched to a logged error
         ))
+        if post and post["via"] == "bot" and error_id:
+            # Link the thread first: a reply can arrive within a second of the alert appearing.
+            # The permalink only serves the dashboard, so it is fetched afterwards.
+            link_alert(error_id, post["channel"], post["ts"])
+            permalink = slack_permalink(post["channel"], post["ts"])
+            if permalink:
+                save_alert_permalink(error_id, permalink)
     except Exception as e:   # never let a background failure vanish silently
         print("Alert pipeline failed:", e)
 
@@ -515,10 +592,6 @@ def report_db_error(e: Exception, source: str, action: str):
 def root():
     return render_template('index.html')
 
-@app.route('/chat')
-def chat_page():
-    return render_template('chat.html')
-
 MAX_HISTORY_TURNS = 6
 _schema_summary = None
 
@@ -535,100 +608,53 @@ def get_schema_summary(cur) -> str:
         _schema_summary = "; ".join(f"{t}({', '.join(cols)})" for t, cols in tables.items())
     return _schema_summary
 
-@app.route('/api/chat', methods=['POST'])
-def chat_api():
-    payload = request.get_json(silent=True) or {}
-    question = (payload.get('question') or '').strip()
-    include_recent = bool(payload.get('include_recent', True))
+BOT_INSTRUCTIONS = """You are @SelfHeal, a Slack bot that helps engineers understand and fix errors in a PostgreSQL-backed app.
+Answer in at most 150 words: lead with the cause and the fix, use short bullets, and include a code or SQL snippet only when it helps.
+Give a longer, more detailed answer only when the user asks for one (for example "explain more" or "show the full query").
+Values in errors are masked as <email> or '<value>'. The engineer sees the real values in the alert, so don't ask for them.
+When SQL would help, write it against the schema below."""
 
-    if not question:
-        return jsonify({"error": "question is required"}), 400
+def answer_bot_question(question: str, error_id: int = None, history=()) -> str:
+    """The answer @SelfHeal posts in Slack, as Markdown.
 
-    # Earlier turns of this conversation (the browser sends them; the server keeps no state)
-    history = ""
-    for turn in (payload.get('history') or [])[-MAX_HISTORY_TURNS:]:
-        if isinstance(turn, dict) and turn.get('role') in ('user', 'assistant') and isinstance(turn.get('content'), str):
-            history += f"{turn['role'].capitalize()}: {turn['content'][:1500]}\n"
+    `error_id` is the error whose alert thread the question was asked in (None for a general
+    question); `history` holds the thread's earlier turns as {"role", "content"} dicts.
+    OpenAI only ever sees masked text: error messages go through normalize_error, the
+    question and the history too (emails and quoted values masked), and employee rows are not included."""
+    with pooled_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+        focus, search_for = "", normalize_error(question)
+        if error_id is not None:
+            cur.execute("SELECT * FROM error_logs WHERE id = %s;", (error_id,))
+            row = cur.fetchone()
+            if not row:
+                return f"I can't find error #{error_id}. It may have been cleared from the database."
+            category, severity, _ = categorize_error(row['error_message'], row['error_code'], row['pgcode'])
+            cur.execute("SELECT count(*) FROM error_logs WHERE fingerprint = %s;", (row['fingerprint'],))
+            seen = max(cur.fetchone()[0], 1)        # rows from before fingerprints existed match nothing
+            search_for = normalize_error(row['error_message'])
+            focus = (f"The question is about error #{row['id']}: {category}, severity {severity}, code {row['error_code']}, "
+                     f"from {row['source']} at {row['created_at']:%Y-%m-%d %H:%M}, seen {seen} time(s).\n"
+                     f"Error message: {search_for}\n")
 
-    focus = ""    # an error the user opened the chat from (dashboard button or Slack link)
-    error_id = payload.get('error_id')
-    if isinstance(error_id, int):
-        try:
-            with get_conn().cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-                cur.execute("SELECT id, error_code, error_message, source, created_at FROM error_logs WHERE id = %s;", (error_id,))
-                row = cur.fetchone()
-                if row:
-                    focus = f"The user is asking about this specific error: {dict(row)}\n"
-                else:   # a stale link (cleared database, old Slack alert): say so instead of improvising
-                    return jsonify({"answer": f"I can't find error #{error_id}. It may have been cleared from the database, "
-                                              "or the link is from a different environment. "
-                                              "Open the dashboard to pick one of the current errors, or ask me a general question."}), 200
-        except Exception as e:
-            print("Could not load focused error:", e)
+        cur.execute("SELECT count(*) FROM employee;")
+        employees = cur.fetchone()[0]
+        cur.execute("SELECT count(*) FROM error_logs;")
+        total_errors = cur.fetchone()[0]
+        cur.execute("SELECT id, error_code, error_message, source, created_at FROM error_logs ORDER BY id DESC LIMIT 10;")
+        recent = "\n".join(
+            f"  - #{r['id']} {r['created_at']:%Y-%m-%d %H:%M} {r['error_code']} from {r['source']}: "
+            f"{(normalize_error(r['error_message']).splitlines() or [''])[0][:200]}" for r in cur.fetchall())
+        schema = get_schema_summary(cur)
 
-    # Get database context for intelligent responses
-    db_context = ""
-    used = {"employees": None, "errors": 0, "focus": error_id if focus else None, "similar": 0}   # shown under each answer
-    try:
-        with get_conn().cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-            # Get employee count
-            cur.execute("SELECT COUNT(*) as employee_count FROM employee;")
-            emp_count = cur.fetchone()['employee_count']
-            
-            # Get recent employees
-            cur.execute("SELECT name, email, department FROM employee ORDER BY id DESC LIMIT 5;")
-            recent_emps = cur.fetchall()
-            
-            # Get error statistics
-            cur.execute("SELECT COUNT(*) as error_count FROM error_logs;")
-            error_count = cur.fetchone()['error_count']
-            
-            # Recent error rows are only included when the UI toggle is on
-            recent_errors = []
-            if include_recent:
-                cur.execute("""
-                    SELECT id, error_code, error_message, source, created_at
-                    FROM error_logs
-                    ORDER BY id DESC
-                    LIMIT 10;
-                """)
-                recent_errors = cur.fetchall()
-            
-            used["employees"] = emp_count
-            used["errors"] = len(recent_errors)
-            db_context = f"""Database Context:
-- Schema (use these exact table and column names in SQL): {get_schema_summary(cur)}
-- Total employees: {emp_count}
-- Total errors logged: {error_count}
-- Recent employees: {[dict(emp) for emp in recent_emps]}
-"""
-            if include_recent:
-                db_context += f"- Recent errors: {[dict(err) for err in recent_errors]}\n"
-    except Exception as e:
-        db_context = f"Database context unavailable: {str(e)}"
-
-    # Enhanced system prompt for better responses
-    system_prompt = """You are a helpful database assistant for a self-healing system. You can:
-1. Answer questions about database errors and their solutions
-2. Provide statistics about employees and error logs
-3. Explain database concepts and troubleshooting steps
-4. Help with data analysis and insights
-
-Always be helpful, accurate, and provide actionable advice. If you need specific data, mention that the user can ask for database queries."""
-
-    composed_question = f"{system_prompt}\n\n{db_context}\n{focus}\n"
-    if history:
-        composed_question += f"Conversation so far:\n{history}\n"
-    composed_question += f"User question: {question}"
-
-    try:
-        # Search the index with the user's question only, not the long prompt around it
-        similar = retrieve_docs(normalize_error(question))
-        used["similar"] = len(similar)
-        return jsonify({"answer": generate_answer(composed_question, "\n\n".join(similar)), "used": used}), 200
-    except Exception as e:
-        print("Chat failed:", e)
-        return jsonify({"error": f"chat failed: {e}"}), 500
+    prompt = (f"{BOT_INSTRUCTIONS}\n\nDatabase:\n- Schema: {schema}\n- Employees: {employees}\n"
+              f"- Errors logged: {total_errors}\n- Recent errors:\n{recent or '  (none)'}\n\n{focus}")
+    turns = [t for t in history if t.get("role") in ("user", "assistant") and isinstance(t.get("content"), str)]
+    if turns:
+        prompt += "Conversation so far:\n" + "".join(
+            f"{t['role'].capitalize()}: {normalize_error(t['content'])[:1500]}\n" for t in turns[-MAX_HISTORY_TURNS:])
+    prompt += f"\nUser question: {normalize_error(question)}"
+    # Similar past errors, found by the error itself when there is one (closer than the question's wording)
+    return generate_answer(prompt, "\n\n".join(retrieve_docs(search_for)))
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -761,6 +787,13 @@ def api_get_error(error_id):
             cur.execute("SELECT count(*) AS n, min(created_at) AS first, max(created_at) AS last "
                         "FROM error_logs WHERE fingerprint = %s;", (row['fingerprint'],))
             stats = cur.fetchone() if row['fingerprint'] else None
+            # A repeat held back by alert grouping has no alert of its own: link the latest alert for it
+            slack_url = row['slack_permalink']
+            if not slack_url and row['fingerprint']:
+                cur.execute("SELECT slack_permalink FROM error_logs WHERE fingerprint = %s AND slack_permalink IS NOT NULL "
+                            "ORDER BY id DESC LIMIT 1;", (row['fingerprint'],))
+                found = cur.fetchone()
+                slack_url = found['slack_permalink'] if found else None
     except Exception as e:
         return jsonify({"error": f"Failed to fetch error: {e}"}), 500
 
@@ -787,33 +820,23 @@ def api_get_error(error_id):
         "first_seen": stats['first'].isoformat() if stats else row['created_at'].isoformat(),
         "last_seen": stats['last'].isoformat() if stats else row['created_at'].isoformat(),
         "similar": similar,
+        "slack_url": slack_url,                  # the alert's thread; None for webhook-only alerts
     }), 200
 
-MAX_QUERY_ROWS = 500
-
-@app.route('/api/db-query', methods=['POST'])
-def db_query():
-    """Execute read-only database queries for chatbot intelligence"""
-    payload = request.get_json(silent=True) or {}
-    query = (payload.get('query') or '').strip()
-
-    ok, problem = validate_readonly_query(query)
-    if not ok:
-        return jsonify({"error": problem}), 400
-
+def start_slack_bot():
+    """Connect @SelfHeal to Slack. Alerts still go out (by bot or webhook) if this fails."""
+    if not (SLACK_BOT_TOKEN and SLACK_APP_TOKEN):
+        print("ℹ️  SLACK_BOT_TOKEN / SLACK_APP_TOKEN not set: @SelfHeal won't answer replies.")
+        return
     try:
-        with get_conn().cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-            # The validator above is a convenience check. These two statements are
-            # what actually enforce read-only and bounded runtime: the database
-            # rejects any write in a READ ONLY transaction, and a slow query is cancelled.
-            cur.execute("SET TRANSACTION READ ONLY;")
-            cur.execute("SET LOCAL statement_timeout = '5s';")
-            cur.execute(query)
-            rows = cur.fetchmany(MAX_QUERY_ROWS + 1)
-            result = [dict(row) for row in rows[:MAX_QUERY_ROWS]]
-            return jsonify({"result": result, "row_count": len(result), "truncated": len(rows) > MAX_QUERY_ROWS}), 200
+        import slack_bot
+        slack_bot.start(SLACK_BOT_TOKEN, SLACK_APP_TOKEN, answer_bot_question, find_alert_error)
     except Exception as e:
-        return jsonify({"error": f"Query failed: {str(e).splitlines()[0]}"}), 400
+        print("⚠️  Could not connect @SelfHeal to Slack:", e)
 
 if __name__ == '__main__':
+    # Debug mode runs this file twice: a file watcher, and the server it restarts on changes,
+    # which has WERKZEUG_RUN_MAIN set. Only the server connects the bot, or it would answer twice.
+    if os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        start_slack_bot()
     app.run(debug=True, port=PORT)

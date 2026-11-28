@@ -116,7 +116,7 @@ def clip_for_slack(text: str, limit: int = 1200) -> str:
     cut = text[:limit].rsplit("\n", 1)[0].rstrip()
     if cut.count("```") % 2:
         cut += "\n```"
-    return cut + "\n_…cut short; ask the chatbot for the full answer._"
+    return cut + "\n_…cut short; reply in the thread to ask @SelfHeal for the rest._"
 
 
 def fingerprint(text: str) -> str:
@@ -132,11 +132,13 @@ SEVERITY_STYLE = {   # emoji, attachment bar colour
 }
 
 def build_slack_payload(category, severity, auto_fixable, error_code, source, error_msg,
-                        explanation, history_lines=(), chat_link=None, dashboard_link=None) -> dict:
-    """The alert as a Slack Block Kit message (works with plain incoming webhooks).
+                        explanation, history_lines=(), dashboard_link=None, reply_hint=False) -> dict:
+    """The alert as a Slack Block Kit message (for the bot or a plain incoming webhook).
 
     `text` is the fallback shown in notifications and by clients without blocks.
-    The coloured bar comes from putting the blocks inside an attachment."""
+    The coloured bar comes from putting the blocks inside an attachment. `reply_hint`
+    adds a line inviting replies; it carries block_id "reply_hint" so a webhook post,
+    which no bot answers, can drop it."""
     emoji, color = SEVERITY_STYLE.get(severity, ("⚠️", "#888888"))
     title = category.replace("_", " ").title()
     summary = slack_escape(error_msg.strip().splitlines()[0])[:140] if error_msg.strip() else ""
@@ -156,15 +158,13 @@ def build_slack_payload(category, severity, auto_fixable, error_code, source, er
     blocks.append({"type": "divider"})
     blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"*Analysis*\n{explanation[:2800]}"}})
 
-    buttons = []
-    if chat_link:
-        buttons.append({"type": "button", "text": {"type": "plain_text", "text": "💬 Ask the chatbot", "emoji": True},
-                        "url": chat_link, "style": "primary"})
     if dashboard_link:
-        buttons.append({"type": "button", "text": {"type": "plain_text", "text": "📊 Open in dashboard", "emoji": True},
-                        "url": dashboard_link})
-    if buttons:
-        blocks.append({"type": "actions", "elements": buttons})
+        blocks.append({"type": "actions", "elements": [
+            {"type": "button", "text": {"type": "plain_text", "text": "📊 Open in dashboard", "emoji": True},
+             "url": dashboard_link}]})
+    if reply_hint:
+        blocks.append({"type": "context", "block_id": "reply_hint", "elements": [
+            {"type": "mrkdwn", "text": "💬 Reply in this thread to ask @SelfHeal about this error"}]})
 
     return {
         "text": f"{emoji} {severity}: {title}: {summary}",

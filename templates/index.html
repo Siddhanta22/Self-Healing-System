@@ -360,9 +360,16 @@
           body.appendChild(ul);
         }
 
-        const ask = el('a', '💬 Ask the chatbot about this error', 'button-link');
-        ask.href = `/chat?error=${d.id}`;
-        body.appendChild(ask);
+        if (d.slack_url && d.slack_url.startsWith('https://')) {
+          const open = el('a', '💬 Open in Slack', 'button-link');
+          open.href = d.slack_url;
+          open.target = '_blank';
+          open.rel = 'noopener';
+          body.appendChild(open);
+          body.appendChild(el('p', 'Reply in the alert\'s thread to ask @SelfHeal about this error.', 'subtitle'));
+        } else {
+          body.appendChild(el('p', 'This error has no Slack thread (its alert went out through the backup webhook, or was not sent).', 'subtitle'));
+        }
       }
 
 

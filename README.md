@@ -2,7 +2,7 @@
 
 **Errors that arrive already explained.**
 
-Self-Heal is an automated debugging system for backend services. The moment an error is caught, it classifies the error, checks it against everything the system has seen before, works out what it means, and posts the cause, a severity label and a suggested fix to Slack. By the time an engineer opens the alert, the first stage of debugging is already done.
+Self-Heal is an automated debugging system for backend services. The moment an error is caught, it classifies the error, checks it against everything the system has seen before, works out what it means, and posts the cause, a severity label and a suggested fix to Slack. By the time an engineer opens the alert, the first stage of debugging is already done. Follow-up questions go in the alert's thread, where the **@SelfHeal** bot answers with the error, its history and similar past errors in hand.
 
 This version is built and demonstrated on PostgreSQL errors. The pipeline itself (catch, classify, retrieve similar past errors, explain, alert) is not tied to a database, and the same approach can be pointed at other parts of a backend. See [Scope](#scope).
 
@@ -23,7 +23,7 @@ Most of the time spent debugging goes to reading, not fixing: finding the error,
 | **Triage** | The engineer judges how serious it is | A LOW, MEDIUM or HIGH label from fixed rules, the same every time |
 | **Past incidents** | Depends on someone remembering or searching old tickets | Similar past errors are found by vector search and used in the explanation |
 | **First fix** | Start from scratch | A suggested fix and prevention steps written for that category of error |
-| **Follow-up questions** | Open a new tab and re-explain the context | A chatbot link in the alert, which already knows the recent errors and database stats |
+| **Follow-up questions** | Open a new tab and re-explain the context | Reply in the alert's Slack thread. @SelfHeal already knows which error it is, how often it has happened and what came before |
 | **Knowledge over time** | Stays in people's heads or buried in tickets | Every error is added to the index, so the next one is explained with more context |
 
 Self-Heal doesn't replace the engineer, and it doesn't apply fixes on its own. It gets them to the point of making the decision, faster.
@@ -34,8 +34,9 @@ Self-Heal doesn't replace the engineer, and it doesn't apply fixes on its own. I
 - **Classifies it** into one of seven categories with a severity (LOW, MEDIUM, HIGH). This uses fixed rules, not the LLM, so the label is always the same for the same error.
 - **Looks up similar past errors** using vector search, so the explanation can build on what has already been seen.
 - **Explains it and suggests a fix** using an OpenAI chat model (`gpt-4o-mini` by default), with a prompt written for that category of error.
-- **Posts the result to Slack**, with a link to a chatbot for follow-up questions.
-- **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, filters by severity and category, repeat counts, a detail view for each error (full message, how often it has happened, similar past errors), and toast messages for new errors. The chatbot page has starter questions, Markdown answers with copy buttons, a "Based on" line under each answer, and a banner when it was opened from a particular error (from the dashboard or a Slack alert). Its read-only SQL box shows results as a table and has example queries.
+- **Posts the result to Slack** as the @SelfHeal bot. Repeats of the same error within 10 minutes are counted, not re-alerted.
+- **Answers follow-up questions in Slack.** Reply in an alert's thread and @SelfHeal answers about that error, keeping track of the conversation so far. Mention it anywhere ("@SelfHeal what failed most today?") for a general question. Answers are short unless you ask for more.
+- **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, filters by severity and category, repeat counts, a detail view for each error (full message, how often it has happened, similar past errors), and toast messages for new errors. Each error links to its Slack thread ("Open in Slack"), so the overview and the conversation are one click apart.
 
 The app that triggers the errors is a small employee directory (add and view employees). It exists so the whole pipeline can be run and demoed end to end against a real PostgreSQL database.
 
@@ -49,26 +50,27 @@ Self-Heal is a pipeline with a source plugged into the front of it. PostgreSQL i
 | Classify and assign severity | Yes: the rules are specific to the source (here, PostgreSQL SQLSTATE codes) |
 | Category-specific prompt | Yes: a lock error and an application exception need different advice |
 | Embed, search past errors, explain | No |
-| Slack alert and chatbot | No |
+| Slack alert and @SelfHeal bot | No |
 
 Adding another source, such as application exceptions or a terminal or log stream, means writing its catch hook, its classification rules and its prompts. The retrieval, explanation and alerting stages are reused as they are. That extension is planned (see [Future scope](#future-scope)), not built.
 
 ## What an alert looks like
 
 ```
-LOCK_CONTENTION Error (Severity: MEDIUM)
-Error Code: LOCK_NOT_AVAILABLE
-Source: add_employee
-Error Details:
-  Table lock detected while inserting employee (name=..., email=..., department=...):
-  canceling statement due to lock timeout
-Auto-fixable: No
+Self-Heal  APP
+🟠 Lock Contention · MEDIUM
+Source: add_employee          Error code: LOCK_NOT_AVAILABLE
+Auto-fixable: No              Severity: Medium
+What happened:
+  Table lock detected while inserting employee (...): canceling statement due to lock timeout
+🔁 Seen 3× since Nov 28 14:02
+Analysis:
+  • <likely cause> • <how to find the blocking session> • <fix>
+[📊 Open in dashboard]
+💬 Reply in this thread to ask @SelfHeal about this error
 
-Expert Analysis:
-  <what the lock is, likely cause, how to find the blocking session,
-   how to fix it and how to prevent it>
-
-Need more help? Open the Self-Healing Chatbot
+   └ Engineer:  how do I find which session is holding the lock?
+   └ Self-Heal: Run SELECT pid, query FROM pg_stat_activity WHERE ... 
 ```
 
 ## How it works
@@ -80,7 +82,8 @@ graph LR
     C --> D[Wrap in category prompt]
     D --> E[Search FAISS for similar past errors]
     E --> F[LLM explains and suggests a fix]
-    F --> G[Slack alert]
+    F --> G[Slack alert from @SelfHeal]
+    G --> I[Thread replies answered by @SelfHeal]
     B --> H[Embed and store in FAISS]
 ```
 
@@ -89,7 +92,10 @@ graph LR
 3. **Build the prompt.** Each category has its own prompt, such as "You are a database expert specializing in data integrity", so a lock error and a permissions error get different advice.
 4. **Find similar past errors.** The error text, with email addresses and quoted values masked, is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. This lookup happens *before* the new error is stored, so an error is never matched against itself. Matches are kept only if their squared L2 distance is 0.5 or less. In testing, the same error with different values scored 0.0, closely related errors 0.3 to 0.4, different errors on the same table 0.6 and up, and unrelated text 1.9 and up. If nothing passes, the LLM answers from its own knowledge.
 5. **Explain.** The error and any matching past errors go to the chat model through a LangChain pipeline, with a prompt that asks for a short Slack-sized answer.
-6. **Alert.** The answer is converted from Markdown to Slack formatting and posted to a Slack incoming webhook. Steps 4 to 6 run in a background thread, so the request that hit the error gets its response immediately. The error is then added to FAISS (once per distinct error), so the next similar error has more to draw on.
+6. **Alert.** The answer is converted from Markdown to Slack formatting and posted by the @SelfHeal bot. Where it was posted is saved on the error's row. If the bot can't post (no token, or a Slack API failure), the incoming webhook posts the alert instead, so it isn't lost; replies to that one aren't answered. Steps 4 to 6 run in a background thread, so the request that hit the error gets its response immediately. The error is then added to FAISS (once per distinct error), so the next similar error has more to draw on.
+7. **Answer follow-ups.** The bot keeps a connection open to Slack (Socket Mode, so no public URL is needed). A reply in an alert's thread is matched to its error through the saved message ID. The bot posts "Looking into it…", builds a prompt from the error, the thread so far, the database schema and recent errors, and replaces the placeholder with the answer. It ignores its own messages, edits and other threads, answers an event Slack resends only once, and lets each person ask 5 questions a minute.
+
+OpenAI only sees masked text: error messages, questions and thread history have emails and quoted values replaced, and no employee rows are sent. The Slack alert itself shows the original error, so the engineer can see which value conflicted.
 
 ### Error categories
 
@@ -114,7 +120,7 @@ Anything that doesn't match is labelled `UNKNOWN` (MEDIUM) and still gets an exp
 | Vector search | FAISS (exact search, `IndexFlatL2`) |
 | LLM and embeddings | OpenAI chat model (`OPENAI_CHAT_MODEL`, default `gpt-4o-mini`), `text-embedding-3-small` |
 | Orchestration | LangChain |
-| Alerts | Slack incoming webhooks |
+| Slack | `slack_bolt` bot over Socket Mode; incoming webhook as backup |
 | Frontend | Flask templates (Jinja2), vanilla JavaScript, plain CSS, no build step |
 
 ## Run it locally
@@ -124,7 +130,7 @@ Anything that doesn't match is labelled `UNKNOWN` (MEDIUM) and still gets an exp
 - Python 3.10 or newer
 - A running PostgreSQL instance
 - An OpenAI API key
-- A Slack incoming webhook URL (required: the app reads `SLACK_WEBHOOK` at startup and won't start without it)
+- A Slack workspace where you can install an app (see [Set up the Slack bot](#set-up-the-slack-bot)). A bare incoming webhook is enough for alerts without the bot
 
 ### 1. Create the database
 
@@ -158,14 +164,28 @@ Create a `.env` file in the project root. It is gitignored.
 ```bash
 OPENAI_API_KEY=sk-your-key-here
 OPENAI_CHAT_MODEL=gpt-4o-mini   # optional; this is the default
-SLACK_WEBHOOK=https://hooks.slack.com/services/xxx/yyy/zzz
+SLACK_BOT_TOKEN=xoxb-...        # the bot: posts alerts and answers questions
+SLACK_APP_TOKEN=xapp-...        # Socket Mode connection
+SLACK_CHANNEL=#all-slackers     # where alerts go (name or ID)
+SLACK_WEBHOOK=https://hooks.slack.com/services/xxx/yyy/zzz   # backup for alerts
 DATABASE_URL=postgresql+psycopg2://user:pass@localhost:5432/self_healing_app
-CHATBOT_URL=http://127.0.0.1:5001/chat
+APP_URL=http://127.0.0.1:5001   # used for the "Open in dashboard" button in alerts
 ```
 
-Optional: `CORS_ORIGINS=https://a.example,https://b.example` lets those sites call the API. By default no cross-origin access is allowed, since the dashboard and chatbot are served by the app itself.
+The app needs the bot settings, the webhook, or both. With only the webhook, alerts arrive but nobody answers replies.
 
-`CHATBOT_URL` is the link placed in each Slack alert. Change it if you run the app somewhere other than your own machine.
+Optional: `CORS_ORIGINS=https://a.example,https://b.example` lets those sites call the API. By default no cross-origin access is allowed, since the dashboard is served by the app itself.
+
+### Set up the Slack bot
+
+At [api.slack.com/apps](https://api.slack.com/apps), create an app (or open your existing one):
+
+1. **Socket Mode:** turn it on and generate an app-level token with the `connections:write` scope. That's `SLACK_APP_TOKEN`.
+2. **OAuth & Permissions → Bot Token Scopes:** add `chat:write`, `app_mentions:read` and `channels:history` (`groups:history` too for a private channel).
+3. **Event Subscriptions:** turn on, and under *Subscribe to bot events* add `app_mention` and `message.channels` (for a private channel, also `message.groups`).
+4. **App Home / Basic Information:** name it Self-Heal, with username `selfheal`.
+5. **Install App:** install (or reinstall) to the workspace and copy the Bot User OAuth Token. That's `SLACK_BOT_TOKEN`.
+6. In the alerts channel, run `/invite @Self-Heal`.
 
 ### 3. Install and start
 
@@ -177,7 +197,7 @@ python3 db_app.py
 ### 4. Open it
 
 - Dashboard: `http://127.0.0.1:5001/`
-- Chatbot: `http://127.0.0.1:5001/chat`
+- Questions: in Slack, reply under an alert or mention @SelfHeal. The terminal prints "@SelfHeal connected to Slack" when the bot is ready.
 
 The app runs on port 5001 (set `PORT` in `.env` to change it). It avoids 5000 because macOS's AirPlay Receiver listens there and answers with a 403, which looks like the app is broken.
 
@@ -195,17 +215,17 @@ createdb self_healing_test             # a throwaway database: its tables are em
 TEST_DATABASE_URL=postgresql://localhost/self_healing_test python3 -m pytest
 ```
 
-The integration tests cover the employee endpoints, duplicate and lock errors, 40 simultaneous requests (a regression test for lost writes), the SQL box's restrictions, and index lookup. OpenAI and Slack are never called.
+The integration tests cover the employee endpoints, duplicate and lock errors, 40 simultaneous requests (a regression test for lost writes), index lookup, posting alerts by bot or webhook, linking alerts to their errors, and what the bot sends to OpenAI. The unit tests cover the bot's message handling (which messages it answers or ignores, thread history, repeated events, rate limits) with a fake Slack client. OpenAI and Slack are never called.
 
 ## Project layout
 
 | Path | Purpose |
 |---|---|
-| `db_app.py` | The application: routes, connection pool, RAG pipeline, background alerts |
+| `db_app.py` | The application: routes, connection pool, RAG pipeline, background alerts, the answers @SelfHeal gives |
+| `slack_bot.py` | @SelfHeal: which Slack messages it answers, thread history, rate limits, and the Socket Mode connection |
 | `error_utils.py` | Error classification, masking of personal data, Slack formatting (no I/O) |
-| `sql_guard.py` | Validation for the chatbot's read-only SQL box |
 | `tests/` | Unit tests, plus integration tests that run when `TEST_DATABASE_URL` is set (see [Tests](#tests)) |
-| `templates/` | Dashboard (`index.html`) and chatbot (`chat.html`) |
+| `templates/` | Dashboard (`index.html`) |
 | `static/styles.css` | Styling |
 | `error_vectordb.py`, `empty_vectordb.py`, `llm.py` | Standalone helper scripts: add one error to the index, rebuild the whole index from `error_logs` (`python3 empty_vectordb.py`, worth running once after upgrading), and a retrieval test |
 | `faiss_index/` | The vector index on disk, created at runtime and gitignored |
@@ -214,16 +234,21 @@ The integration tests cover the employee endpoints, duplicate and lock errors, 4
 
 - Not deployed anywhere. It runs locally and doesn't handle live traffic.
 - The app uses a pool of 10 database connections, one per request, and runs on Flask's development server. Beyond that many simultaneous requests, further ones wait up to 10 seconds for a free connection.
-- The chatbot's SQL box is restricted in three layers: a validator that allows a single `SELECT` or `WITH` and blocks dangerous functions, a read-only transaction, and a 5 second timeout. The validator is a word-level check, not a full SQL parser. For anything beyond local use, connect the app as a database role that only has `SELECT` privileges.
+- The bot runs inside the app's process and is started by `python3 db_app.py`, so it answers only while the app is running. A production server such as gunicorn would need it started another way.
+- Only alerts posted by the bot can be replied to. Alerts sent through the backup webhook, or posted before the bot was set up, have no thread the bot recognises.
 - Email addresses and quoted values are masked before an error is sent to OpenAI or stored in the index. Other personal data, such as a name that appears unquoted in an error message, is not detected. The Slack alert shows the original error.
 - The LLM's answer is not checked before it goes to Slack. A confident but wrong fix is possible, which is why nothing is applied automatically.
-- A Slack post is retried once, but repeated identical errors are not grouped together, so a failure that repeats 100 times sends 100 alerts.
+- Alert grouping is kept in memory, so a restart starts a new 10-minute window.
 - The add-employee and list-employees paths are wired into error handling. Of the seven categories, duplicate-data, lock, and not-null constraint errors have been tested end to end.
 - The dashboard loads the 100 most recent errors. Its filters and its "High Severity" and "Auto-fixable" counts cover those, not the whole table.
-- The chatbot keeps no history on the server. The browser sends the last few turns with each question.
+- The bot reads a thread's last 6 messages as context; anything earlier in a long thread is not used.
 - `auto_fixable` is a label shown in the alert. No code acts on it yet.
 
 ## Future scope
+
+**Slack bot**
+- **Buttons on alerts:** Retry (runs the safe recovery for auto-fixable errors), Resolved (records the fix that worked, so similar errors are answered with it), Mute for an hour.
+- **Slash commands** such as `/selfheal top` and `/selfheal status`, and a daily digest of errors.
 
 **Fixes**
 - **Tiered auto-recovery.** Mechanical fixes, such as retrying a transient connection error, would run automatically. Fixes written by the LLM would be opened as a pull request for a human to review. Sensitive categories, such as permissions, would stay notify-only.
@@ -235,9 +260,7 @@ The integration tests cover the employee endpoints, duplicate and lock errors, 4
 
 **Reliability**
 - A production server (gunicorn) and a durable job queue for alerts, so a restart can't drop one in flight.
-- De-duplication of repeated alerts, such as "seen 14 times in the last hour".
 - Broader detection of personal data (names, phone numbers) before it reaches the LLM.
-- A real SQL parser for the chatbot's query box.
 
 **Operations**
 - Error trend dashboards, and alerts when error rates spike.

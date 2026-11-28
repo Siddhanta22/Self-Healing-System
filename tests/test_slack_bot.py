@@ -1,0 +1,208 @@
+"""The bot's message handling, with Slack and the answering function faked. No network, no database."""
+import pytest
+
+from slack_bot import HELP_TEXT, PLACEHOLDER, RATE_LIMITED, SelfHealBot
+
+BOT = "UBOT"
+CHANNEL = "C1"
+ALERT_TS = "100.000"          # the alert message the bot posted; error #7 belongs to it
+
+
+class FakeClient:
+    def __init__(self, replies=()):
+        self.posts, self.updates, self.replies = [], [], list(replies)
+
+    def chat_postMessage(self, channel, text, thread_ts=None):
+        ts = f"9{len(self.posts)}.000"
+        self.posts.append({"channel": channel, "text": text, "thread_ts": thread_ts, "ts": ts})
+        return {"ok": True, "channel": channel, "ts": ts}
+
+    def chat_update(self, channel, ts, text):
+        self.updates.append({"channel": channel, "ts": ts, "text": text})
+        return {"ok": True}
+
+    def conversations_replies(self, channel, ts, limit=50):
+        return {"messages": self.replies}
+
+
+class SyncExecutor:
+    def submit(self, fn, *args):
+        fn(*args)
+
+
+def make_bot(client=None, answer=None, alerts=None, **kw):
+    calls = []
+    alerts = {(CHANNEL, ALERT_TS): 7} if alerts is None else alerts
+
+    def answer_fn(question, error_id, history):
+        calls.append({"question": question, "error_id": error_id, "history": history})
+        return answer(question) if answer else "**Cause:** the email already exists."
+
+    bot = SelfHealBot(client or FakeClient(), BOT, answer_fn, lambda ch, ts: alerts.get((ch, ts)),
+                      executor=SyncExecutor(), **kw)
+    bot.calls = calls
+    return bot
+
+
+def reply(text, ts="101.000", user="UANN", **extra):
+    return {"type": "message", "channel": CHANNEL, "user": user, "text": text, "ts": ts, "thread_ts": ALERT_TS, **extra}
+
+
+def mention(text, ts="200.000", thread_ts=None, user="UANN"):
+    e = {"type": "app_mention", "channel": CHANNEL, "user": user, "text": f"<@{BOT}> {text}", "ts": ts}
+    if thread_ts:
+        e["thread_ts"] = thread_ts
+    return e
+
+
+def test_reply_under_an_alert_is_answered_about_that_error_in_the_thread():
+    bot = make_bot()
+    bot.handle_event(reply("why did this happen?"), "Ev1")
+
+    assert bot.calls[0]["question"] == "why did this happen?" and bot.calls[0]["error_id"] == 7
+    placeholder = bot.client.posts[0]
+    assert placeholder["thread_ts"] == ALERT_TS and "Looking into it" in placeholder["text"]
+    assert bot.client.updates == [{"channel": CHANNEL, "ts": placeholder["ts"],
+                                   "text": "*Cause:* the email already exists."}]   # Markdown converted for Slack
+
+
+def test_mention_in_the_channel_is_a_general_question_answered_in_a_new_thread():
+    bot = make_bot()
+    bot.handle_event(mention("what broke today?"), "Ev1")
+    assert bot.calls[0]["question"] == "what broke today?" and bot.calls[0]["error_id"] is None
+    assert bot.client.posts[0]["thread_ts"] == "200.000"
+
+
+def test_mention_inside_an_alert_thread_is_about_that_error():
+    bot = make_bot()
+    bot.handle_event(mention("is this serious?", ts="102.000", thread_ts=ALERT_TS), "Ev1")
+    assert bot.calls[0]["error_id"] == 7 and bot.client.posts[0]["thread_ts"] == ALERT_TS
+
+
+def test_the_message_copy_of_a_mention_is_left_to_the_mention_handler():
+    """Slack sends a mention twice: as app_mention and as a plain message. Only one may be answered."""
+    bot = make_bot()
+    bot.handle_event(reply(f"<@{BOT}> is this serious?"), "Ev1")
+    assert bot.calls == [] and bot.client.posts == []
+
+
+@pytest.mark.parametrize("event", [
+    reply("my own answer", user=BOT),                              # the bot's own message
+    reply("posted by an app", bot_id="B123"),                      # any bot
+    reply("edited", subtype="message_changed"),                    # edits, joins, deletions
+    {**reply("top-level chatter"), "thread_ts": None},             # not in a thread, no mention
+    {**reply("other thread"), "thread_ts": "555.000"},             # a thread that isn't an alert
+])
+def test_ignored_messages_cost_nothing(event):
+    bot = make_bot()
+    bot.handle_event(event, "Ev1")
+    assert bot.calls == [] and bot.client.posts == []
+
+
+def test_an_event_slack_resends_is_answered_once():
+    bot = make_bot()
+    bot.handle_event(reply("why?"), "Ev1")
+    bot.handle_event(reply("why?"), "Ev1")
+    assert len(bot.calls) == 1
+
+
+def test_thread_history_is_sent_with_roles_without_the_alert_or_placeholders():
+    client = FakeClient(replies=[
+        {"ts": ALERT_TS, "bot_id": "B1", "user": BOT, "text": "LOW: Duplicate Data ..."},     # the alert itself
+        {"ts": "101.000", "user": "UANN", "text": "why did this happen?"},
+        {"ts": "101.500", "bot_id": "B1", "user": BOT, "text": "The email already exists."},
+        {"ts": "101.600", "bot_id": "B1", "user": BOT, "text": PLACEHOLDER},                  # a stale placeholder
+        {"ts": "102.000", "user": "UANN", "text": "how do I find it?"},                       # the current question
+    ])
+    bot = make_bot(client)
+    bot.handle_event(reply("how do I find it?", ts="102.000"), "Ev1")
+    assert bot.calls[0]["history"] == [
+        {"role": "user", "content": "why did this happen?"},
+        {"role": "assistant", "content": "The email already exists."},
+    ]
+
+
+def test_history_keeps_only_the_most_recent_turns():
+    replies = [{"ts": f"10{i}.000", "user": "UANN", "text": f"q{i}"} for i in range(1, 10)]
+    bot = make_bot(FakeClient(replies), history_turns=3)
+    bot.handle_event(reply("now", ts="999.000"), "Ev1")
+    assert [t["content"] for t in bot.calls[0]["history"]] == ["q7", "q8", "q9"]
+
+
+def test_a_person_asking_too_fast_is_told_to_wait_without_an_llm_call():
+    now = [0.0]
+    bot = make_bot(max_per_minute=2, clock=lambda: now[0])
+    for i in range(3):
+        bot.handle_event(reply("again?", ts=f"10{i + 1}.000"), f"Ev{i}")
+    assert len(bot.calls) == 2
+    assert "minute" in bot.client.posts[-1]["text"]
+    now[0] = 61.0                                                    # a minute later they can ask again
+    bot.handle_event(reply("again?", ts="110.000"), "Ev9")
+    assert len(bot.calls) == 3
+
+
+def test_rate_limit_is_per_person():
+    bot = make_bot(max_per_minute=1, clock=lambda: 0.0)
+    bot.handle_event(reply("q", user="UANN"), "Ev1")
+    bot.handle_event(reply("q", ts="102.000", user="UBOB"), "Ev2")
+    assert len(bot.calls) == 2
+
+
+def test_when_answering_fails_the_placeholder_says_so():
+    def boom(q):
+        raise RuntimeError("OpenAI is down")
+    bot = make_bot(answer=boom)
+    bot.handle_event(reply("why?"), "Ev1")
+    assert "couldn't answer" in bot.client.updates[0]["text"]
+    assert "Looking into it" not in bot.client.updates[0]["text"]
+
+
+def test_a_bare_mention_gets_help_without_an_llm_call():
+    bot = make_bot()
+    bot.handle_event(mention(""), "Ev1")
+    assert bot.calls == [] and "Reply under an alert" in bot.client.posts[0]["text"]
+
+
+def test_a_bare_mention_in_an_alert_thread_explains_the_error():
+    bot = make_bot()
+    bot.handle_event(mention("", ts="102.000", thread_ts=ALERT_TS), "Ev1")
+    assert bot.calls[0]["error_id"] == 7 and bot.calls[0]["question"]
+
+
+def test_long_answers_are_cut_for_slack():
+    bot = make_bot(answer=lambda q: "line\n" * 2000)
+    bot.handle_event(reply("everything please"), "Ev1")
+    text = bot.client.updates[0]["text"]
+    assert len(text) < 4000 and "cut short" in text
+
+
+@pytest.mark.parametrize("subtype", ["thread_broadcast", "file_share"])
+def test_replies_also_sent_to_the_channel_or_with_a_file_are_still_answered(subtype):
+    bot = make_bot()
+    bot.handle_event(reply("why?", subtype=subtype), "Ev1")
+    assert len(bot.calls) == 1
+
+
+def test_mention_in_a_non_alert_thread_sees_the_message_that_started_it():
+    client = FakeClient(replies=[
+        {"ts": "300.000", "user": "UANN", "text": "psycopg2.OperationalError: server closed the connection"},
+        {"ts": "301.000", "user": "UBOB", "text": f"<@{BOT}> what does this mean?"},
+    ])
+    bot = make_bot(client)
+    bot.handle_event(mention("what does this mean?", ts="301.000", thread_ts="300.000"), "Ev1")
+    assert bot.calls[0]["error_id"] is None
+    assert bot.calls[0]["history"] == [{"role": "user", "content": "psycopg2.OperationalError: server closed the connection"}]
+
+
+def test_history_leaves_out_notices_and_other_bots():
+    client = FakeClient(replies=[
+        {"ts": "101.000", "user": "UANN", "text": "why?"},
+        {"ts": "101.100", "bot_id": "B1", "user": BOT, "text": RATE_LIMITED},
+        {"ts": "101.200", "bot_id": "B1", "user": BOT, "text": HELP_TEXT},
+        {"ts": "101.300", "bot_id": "B9", "user": "UOTHERBOT", "text": "Deploy finished"},
+        {"ts": "101.400", "bot_id": "B1", "user": BOT, "text": "Because of a lock."},
+    ])
+    bot = make_bot(client)
+    bot.handle_event(reply("ok, and now?", ts="102.000"), "Ev1")
+    assert bot.calls[0]["history"] == [{"role": "user", "content": "why?"},
+                                       {"role": "assistant", "content": "Because of a lock."}]

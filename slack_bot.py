@@ -1,0 +1,157 @@
+"""@SelfHeal, the two-way Slack bot.
+
+It answers two kinds of message, and stays quiet for everything else:
+  * a reply in the thread of an alert it posted: a question about that error
+  * an @SelfHeal mention: a general question (or about the alert, when inside its thread)
+
+Slack runs none of this code. With Socket Mode the app opens a connection to Slack,
+Slack sends events down it, and the replies go back through the Web API, so no
+public URL is needed. `SelfHealBot` holds the rules and is tested with a fake client;
+`start()` wires it to the real connection.
+"""
+import re
+import threading
+import time
+from collections import OrderedDict, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+
+from error_utils import clip_for_slack, markdown_to_slack
+
+PLACEHOLDER = "🔎 Looking into it…"
+HELP_TEXT = ("Reply under an alert to ask about that error, or mention me with a question, "
+             "such as _@SelfHeal which error happened most today?_")
+RATE_LIMITED = "You're asking faster than I can keep up. Try again in a minute."
+EXPLAIN_THIS = "Explain this error: what caused it and how do I fix it?"
+NOTICES = {PLACEHOLDER, HELP_TEXT, RATE_LIMITED}
+# Replies that are still questions: also sent to the channel, or with a file (a screenshot, a log)
+ANSWERED_SUBTYPES = {None, "thread_broadcast", "file_share"}
+
+
+class SelfHealBot:
+    def __init__(self, client, bot_user_id, answer_fn, find_error_fn, executor=None,
+                 max_per_minute=5, history_turns=6, clock=time.monotonic):
+        """answer_fn(question, error_id, history) -> Markdown answer.
+        find_error_fn(channel, thread_ts) -> the error_logs id of the alert that started the thread, or None."""
+        self.client, self.bot_user_id = client, bot_user_id
+        self.answer_fn, self.find_error_fn = answer_fn, find_error_fn
+        self.executor = executor or ThreadPoolExecutor(max_workers=4, thread_name_prefix="slackbot")
+        self.max_per_minute, self.history_turns, self.clock = max_per_minute, history_turns, clock
+        self._mention = re.compile(rf"<@{re.escape(bot_user_id)}>\s*")
+        self._lock = threading.Lock()
+        self._seen_events = OrderedDict()          # event ids already handled (Slack resends slow ones)
+        self._asked = defaultdict(deque)            # user -> times of their recent questions
+
+    # -- entry point: one Slack event (message or app_mention) ---------------------------
+    def handle_event(self, event, event_id=None):
+        if self._already_seen(event_id):
+            return
+        if event.get("bot_id") or event.get("subtype") not in ANSWERED_SUBTYPES \
+                or event.get("user") in (None, self.bot_user_id):
+            return                                  # bots (including us), edits, deletions, joins: never answered
+        channel, ts, thread_ts = event["channel"], event["ts"], event.get("thread_ts")
+        text = event.get("text") or ""
+        mentioned = bool(self._mention.search(text))
+
+        if event.get("type") == "message":
+            if mentioned:
+                return                              # the app_mention copy of this message answers it
+            if not thread_ts or thread_ts == ts:
+                return                              # top-level chatter
+            error_id = self.find_error_fn(channel, thread_ts)
+            if error_id is None:
+                return                              # a thread that isn't one of our alerts
+        else:                                       # app_mention
+            error_id = self.find_error_fn(channel, thread_ts) if thread_ts else None
+
+        reply_in = thread_ts or ts
+        question = self._mention.sub("", text).strip()
+        if not question:
+            if error_id is None:
+                self.client.chat_postMessage(channel=channel, thread_ts=reply_in, text=HELP_TEXT)
+                return
+            question = EXPLAIN_THIS
+
+        if not self._allow(event["user"]):
+            self.client.chat_postMessage(channel=channel, thread_ts=reply_in, text=RATE_LIMITED)
+            return
+
+        placeholder = self.client.chat_postMessage(channel=channel, thread_ts=reply_in, text=PLACEHOLDER)
+        self.executor.submit(self._answer, channel, placeholder["ts"], thread_ts, ts, question, error_id)
+
+    # -- background: build the answer and replace the placeholder -------------------------
+    def _answer(self, channel, placeholder_ts, thread_ts, current_ts, question, error_id):
+        try:
+            history = self._history(channel, thread_ts, current_ts, skip_root=error_id is not None) if thread_ts else []
+            answer = self.answer_fn(question, error_id, history)
+            text = clip_for_slack(markdown_to_slack(answer), limit=3000)
+        except Exception as e:
+            print("Slack bot could not answer:", e)
+            text = "⚠️ Sorry, I couldn't answer that right now. Try again in a moment."
+        try:
+            self.client.chat_update(channel=channel, ts=placeholder_ts, text=text)
+        except Exception as e:
+            print("Slack bot could not post its answer:", e)
+
+    def _history(self, channel, thread_ts, current_ts, skip_root):
+        """Earlier turns of the thread, oldest first. Left out: the current question, the bot's
+        notices, other bots' posts, and (`skip_root`) an alert that starts the thread, since the
+        answer function loads that error from the database. In any other thread the first
+        message is what the question is about, so it stays."""
+        messages = self.client.conversations_replies(channel=channel, ts=thread_ts, limit=50)["messages"]
+        turns = []
+        for m in messages:
+            if m.get("ts") == current_ts or (skip_root and m.get("ts") == thread_ts):
+                continue
+            mine = m.get("user") == self.bot_user_id
+            if m.get("bot_id") and not mine:
+                continue
+            content = self._mention.sub("", m.get("text") or "").strip()
+            if not content or (mine and content in NOTICES):
+                continue
+            turns.append({"role": "assistant" if mine else "user", "content": content[:1500]})
+        return turns[-self.history_turns:]
+
+    # -- guards ---------------------------------------------------------------------------
+    def _already_seen(self, event_id):
+        if not event_id:
+            return False
+        with self._lock:
+            if event_id in self._seen_events:
+                return True
+            self._seen_events[event_id] = True
+            while len(self._seen_events) > 500:
+                self._seen_events.popitem(last=False)
+            return False
+
+    def _allow(self, user):
+        now = self.clock()
+        with self._lock:
+            recent = self._asked[user]
+            while recent and now - recent[0] >= 60:
+                recent.popleft()
+            if len(recent) >= self.max_per_minute:
+                return False
+            recent.append(now)
+            return True
+
+
+def start(bot_token, app_token, answer_fn, find_error_fn):
+    """Connect to Slack over Socket Mode in the background. Returns the handler."""
+    from slack_bolt import App
+    from slack_bolt.adapter.socket_mode import SocketModeHandler
+
+    app = App(token=bot_token)
+    bot = SelfHealBot(app.client, app.client.auth_test()["user_id"], answer_fn, find_error_fn)
+
+    @app.event("message")
+    def on_message(event, body):
+        bot.handle_event(event, body.get("event_id"))
+
+    @app.event("app_mention")
+    def on_mention(event, body):
+        bot.handle_event(event, body.get("event_id"))
+
+    handler = SocketModeHandler(app, app_token)
+    handler.connect()       # non-blocking: Flask keeps the main thread
+    print("🤖 @SelfHeal connected to Slack (Socket Mode)")
+    return handler

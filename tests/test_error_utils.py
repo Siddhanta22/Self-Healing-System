@@ -90,7 +90,7 @@ class TestSlackPayload:
         args = dict(category="LOCK_CONTENTION", severity="MEDIUM", auto_fixable=False, error_code="LOCK_NOT_AVAILABLE",
                     source="add_employee", error_msg="canceling statement due to lock timeout <b>",
                     explanation="• check blockers", history_lines=["🔁 *Seen 3×*"],
-                    chat_link="http://x/chat?error=7", dashboard_link="http://x/?error=7")
+                    dashboard_link="http://x/?error=7")
         args.update(kw)
         return build_slack_payload(**args)
 
@@ -109,9 +109,14 @@ class TestSlackPayload:
         assert "&lt;!channel&gt;" in text and len(text) < 2700          # Slack rejects sections over 3000 characters
 
     def test_buttons_and_history_are_optional(self):
-        kinds = [b["type"] for b in self.build(history_lines=[], chat_link=None, dashboard_link=None)["attachments"][0]["blocks"]]
+        kinds = [b["type"] for b in self.build(history_lines=[], dashboard_link=None)["attachments"][0]["blocks"]]
         assert "context" not in kinds and "actions" not in kinds
 
-    def test_buttons_link_to_the_error(self):
+    def test_button_links_to_the_error_on_the_dashboard(self):
         actions = self.build()["attachments"][0]["blocks"][-1]["elements"]
-        assert [a["url"] for a in actions] == ["http://x/chat?error=7", "http://x/?error=7"]
+        assert [a["url"] for a in actions] == ["http://x/?error=7"]
+
+    def test_reply_hint_is_a_removable_last_block(self):
+        assert "reply_hint" not in str(self.build())
+        last = self.build(reply_hint=True)["attachments"][0]["blocks"][-1]
+        assert last["block_id"] == "reply_hint" and "@SelfHeal" in last["elements"][0]["text"]

@@ -16,7 +16,8 @@ TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not TEST_DB, reason="TEST_DATABASE_URL not set")
 
 if TEST_DB:
-    os.environ.update(DATABASE_URL=TEST_DB, SLACK_WEBHOOK="http://127.0.0.1:9/unused", OPENAI_API_KEY="sk-test")
+    os.environ.update(DATABASE_URL=TEST_DB, SLACK_WEBHOOK="http://127.0.0.1:9/unused", OPENAI_API_KEY="sk-test",
+                      SLACK_BOT_TOKEN="", SLACK_APP_TOKEN="", SLACK_CHANNEL="")   # "" keeps .env values out
     os.environ.pop("CORS_ORIGINS", None)
     with psycopg2.connect(TEST_DB) as _c, _c.cursor() as _cur:
         _cur.execute("""
@@ -25,6 +26,7 @@ if TEST_DB:
             CREATE TABLE IF NOT EXISTS error_logs (id SERIAL PRIMARY KEY, error_code TEXT, error_message TEXT NOT NULL,
                 source TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, severity TEXT);""")
     import db_app
+    REAL_ANALYZE_AND_ALERT = db_app._analyze_and_alert
 
 
 class SyncExecutor:
@@ -126,39 +128,15 @@ def test_lock_timeout_is_503_and_reads_report_too(client):
     assert client.get("/api/employees").status_code == 200       # and the app recovers
 
 
-def post_query(client, q):
-    return client.post("/api/db-query", json={"query": q})
-
-
-def test_db_query_allows_normal_selects(client):
-    add(client, name="Ann", email="ann@x.com")
-    r = post_query(client, "SELECT created_at FROM error_logs")
-    assert r.status_code == 200
-    r = post_query(client, "SELECT name FROM employee WHERE name LIKE '%nn%'")
-    assert r.get_json()["result"] == [{"name": "Ann"}]
-
-
-@pytest.mark.parametrize("q", ["SELECT pg_read_file('/etc/passwd')", "SELECT pg_sleep(8)", "SELECT 1; DROP TABLE employee"])
-def test_db_query_blocks_dangerous_selects(client, q):
-    assert post_query(client, q).status_code == 400
-
-
-def test_database_itself_refuses_writes_even_if_the_validator_is_fooled(client, monkeypatch):
-    monkeypatch.setattr(db_app, "validate_readonly_query", lambda q: (True, None))
-    r = post_query(client, "INSERT INTO employee (name, email) VALUES ('h', 'h@x.com')")
-    assert r.status_code == 400 and "read-only" in r.get_json()["error"]
-    assert client.get("/api/employees").get_json() == []
-
-
-def test_slow_query_is_cancelled_and_does_not_freeze_the_app(client, monkeypatch):
-    monkeypatch.setattr(db_app, "validate_readonly_query", lambda q: (True, None))
-    t0 = time.time()
-    r = post_query(client, "SELECT pg_sleep(30)")
-    assert r.status_code == 400 and time.time() - t0 < 10
+def test_chat_page_and_query_box_are_gone(client):
+    """Questions are asked in Slack now; the old web chat and its SQL box must not linger."""
+    assert client.get("/chat").status_code == 404
+    assert client.post("/api/chat", json={"question": "hi"}).status_code == 404
+    assert client.post("/api/db-query", json={"query": "SELECT 1"}).status_code == 404
 
 
 def test_no_cors_headers_for_foreign_origins(client):
-    r = client.post("/api/db-query", json={"query": "SELECT 1"}, headers={"Origin": "https://evil.example"})
+    r = client.get("/api/errors", headers={"Origin": "https://evil.example"})
     assert "Access-Control-Allow-Origin" not in r.headers
 
 
@@ -252,20 +230,6 @@ def test_error_detail_endpoint(client, monkeypatch):
     assert client.get("/api/errors/999").status_code == 404
 
 
-def test_slack_payload_is_sent_as_blocks(monkeypatch):
-    posted = {}
-    class R: ok = True; status_code = 200; text = "ok"
-    monkeypatch.setattr(db_app.requests, "post", lambda url, json, timeout: posted.update(json=json) or R())
-    assert db_app.send_slack_message({"text": "hi", "attachments": []}) is True
-    assert posted["json"] == {"text": "hi", "attachments": []}
-    db_app.send_slack_message("plain")
-    assert posted["json"] == {"text": "plain"}
-
-
-def test_chat_about_a_missing_error_says_so_without_calling_the_llm(client, monkeypatch):
-    monkeypatch.setattr(db_app, "generate_answer", lambda *a: pytest.fail("LLM should not be called"))
-    r = client.post("/api/chat", json={"question": "Explain error #99", "error_id": 99})
-    assert r.status_code == 200 and "can't find error #99" in r.get_json()["answer"]
 
 
 def test_errors_endpoint_limit(client):
@@ -278,21 +242,160 @@ def test_errors_endpoint_limit(client):
     assert client.get("/api/errors?limit=abc").status_code == 200                  # bad value falls back to the default
 
 
-def test_chat_reports_what_the_answer_was_based_on(client, monkeypatch):
-    monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: ["similar one"])
-    monkeypatch.setattr(db_app, "generate_answer", lambda question, context: f"ctx={context}")
-    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
-    body = client.post("/api/chat", json={"question": "hi", "error_id": 1}).get_json()
-    assert body["answer"] == "ctx=similar one"
-    assert body["used"] == {"employees": 1, "errors": 1, "focus": 1, "similar": 1}
-    body = client.post("/api/chat", json={"question": "hi", "include_recent": False}).get_json()
-    assert body["used"]["errors"] == 0 and body["used"]["focus"] is None
+# --- Posting alerts: the bot first, the webhook as a backup ---------------------------------
+
+class FakeWebClient:
+    def __init__(self, fail=False):
+        self.fail, self.posted = fail, []
+
+    def chat_postMessage(self, channel, text, attachments=None):
+        if self.fail:
+            raise RuntimeError("invalid_auth")
+        self.posted.append({"channel": channel, "text": text, "attachments": attachments})
+        return {"ok": True, "channel": "C1", "ts": "1700000000.000100"}
+
+    def chat_getPermalink(self, channel, message_ts):
+        return {"ok": True, "permalink": f"https://slackers.slack.com/archives/{channel}/p{message_ts.replace('.', '')}"}
 
 
-def test_chat_prompt_includes_the_real_schema(client, monkeypatch):
-    seen = {}
+@pytest.fixture
+def webhook(monkeypatch):
+    sent = []
+    class R: ok = True; status_code = 200; text = "ok"
+    monkeypatch.setattr(db_app.requests, "post", lambda url, json, timeout: sent.append(json) or R())
+    return sent
+
+
+def alert_payload():
+    return db_app.build_slack_payload("DUPLICATE_DATA", "LOW", True, "DUPLICATE_KEY", "add_employee",
+                                      "duplicate key", "explained", reply_hint=True)
+
+
+def test_bot_posts_the_alert_and_reports_where(monkeypatch, webhook):
+    bot = FakeWebClient()
+    monkeypatch.setattr(db_app, "slack_client", bot)
+    monkeypatch.setattr(db_app, "SLACK_CHANNEL", "#all-slackers")
+    post = db_app.send_slack_message(alert_payload())
+    assert post == {"via": "bot", "channel": "C1", "ts": "1700000000.000100"}
+    assert db_app.slack_permalink("C1", "1700000000.000100") == "https://slackers.slack.com/archives/C1/p1700000000000100"
+    assert bot.posted[0]["channel"] == "#all-slackers" and webhook == []
+    hint = [b for b in bot.posted[0]["attachments"][0]["blocks"] if b.get("block_id") == "reply_hint"]
+    assert hint, "a bot alert tells people they can reply in its thread"
+
+
+def test_webhook_takes_over_when_the_bot_fails_and_drops_the_reply_hint(monkeypatch, webhook):
+    monkeypatch.setattr(db_app, "slack_client", FakeWebClient(fail=True))
+    monkeypatch.setattr(db_app, "SLACK_CHANNEL", "#all-slackers")
+    assert db_app.send_slack_message(alert_payload()) == {"via": "webhook"}
+    blocks = webhook[0]["attachments"][0]["blocks"]
+    assert blocks and not [b for b in blocks if b.get("block_id") == "reply_hint"]   # nobody would answer a reply
+
+
+def test_without_a_bot_token_alerts_use_the_webhook(monkeypatch, webhook):
+    monkeypatch.setattr(db_app, "slack_client", None)
+    assert db_app.send_slack_message("plain") == {"via": "webhook"}
+    assert webhook == [{"text": "plain"}]
+
+
+def test_a_lost_alert_is_reported_as_none(monkeypatch):
+    monkeypatch.setattr(db_app, "slack_client", None)
+    class R: ok = False; status_code = 404; text = "no_service"
+    monkeypatch.setattr(db_app.requests, "post", lambda url, json, timeout: R())
+    assert db_app.send_slack_message("plain") is None
+
+
+# --- Linking the alert to its error (what thread replies and "Open in Slack" rely on) ---------
+
+def run_real_alert(monkeypatch, error_id, post_result, permalink=None):
+    monkeypatch.setattr(db_app, "slack_permalink", lambda channel, ts: permalink)
     monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: [])
-    monkeypatch.setattr(db_app, "generate_answer", lambda question, context: seen.update(q=question) or "ok")
+    monkeypatch.setattr(db_app, "index_error", lambda text, source: True)
+    monkeypatch.setattr(db_app, "generate_answer", lambda q, c: "explained")
+    monkeypatch.setattr(db_app, "send_slack_message", lambda payload: post_result)
+    REAL_ANALYZE_AND_ALERT("DUPLICATE_DATA", "LOW", True, "DUPLICATE_KEY", "add_employee",
+                           "duplicate key value violates unique constraint", error_id, "fp")
+
+
+def test_a_bot_alert_is_linked_to_its_error(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    run_real_alert(monkeypatch, 1, {"via": "bot", "channel": "C1", "ts": "1700000000.000100"},
+                   permalink="https://slackers.slack.com/archives/C1/p1700000000000100")
+    assert db_app.find_alert_error("C1", "1700000000.000100") == 1             # thread replies find the error
+    assert db_app.find_alert_error("C1", "1.0") is None
+    detail = client.get("/api/errors/1").get_json()
+    assert detail["slack_url"] == "https://slackers.slack.com/archives/C1/p1700000000000100"
+
+
+def test_a_repeat_held_back_by_grouping_links_to_the_alert_that_was_sent(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com")
+    add(client, name="Dup", email="ann@x.com"); add(client, name="Dup", email="bob@x.com")   # bob@x.com is fine
+    add(client, name="Dup", email="ann@x.com")                                               # error #2: a repeat
+    run_real_alert(monkeypatch, 1, {"via": "bot", "channel": "C1", "ts": "1.0"}, permalink="https://s/p1")
+    assert client.get("/api/errors/2").get_json()["slack_url"] == "https://s/p1"
+
+
+def test_a_webhook_alert_has_no_slack_link(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    run_real_alert(monkeypatch, 1, {"via": "webhook"})
+    assert client.get("/api/errors/1").get_json()["slack_url"] is None
+
+
+# --- The answer builder the bot uses ----------------------------------------------------------
+
+@pytest.fixture
+def prompt_seen(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: seen.setdefault("search", q) and ["a similar past error"])
+    monkeypatch.setattr(db_app, "generate_answer", lambda q, c: seen.update(prompt=q, context=c) or "the answer")
     db_app._schema_summary = None
-    client.post("/api/chat", json={"question": "how many per department?"})
-    assert "employee(id integer, name text, email text" in seen["q"] and "error_logs(" in seen["q"]
+    return seen
+
+
+def test_answer_is_about_the_alert_error_and_openai_never_sees_personal_data(client, prompt_seen):
+    add(client, name="Annabel Smith", email="annabel@x.com"); add(client, name="Dup", email="annabel@x.com")
+    answer = db_app.answer_bot_question("why did annabel@x.com fail?", error_id=1,
+                                        history=[{"role": "user", "content": "earlier: mail bob@y.com"},
+                                                 {"role": "assistant", "content": "earlier answer"}])
+    prompt = prompt_seen["prompt"]
+    assert answer == "the answer"
+    assert "annabel@x.com" not in prompt and "bob@y.com" not in prompt and "<email>" in prompt
+    assert "Annabel Smith" not in prompt                                       # no employee rows
+    assert "error #1" in prompt and "DUPLICATE_DATA" in prompt                 # the alert's error is the focus
+    assert "employee(id integer, name text, email text" in prompt              # real schema for SQL
+    assert "User: earlier: mail <email>" in prompt and "Assistant: earlier answer" in prompt
+    assert "150 words" in prompt                                               # short by default
+    assert prompt_seen["context"] == "a similar past error"
+
+
+def test_general_question_includes_recent_errors_masked(client, prompt_seen):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    db_app.answer_bot_question("what broke today?")
+    prompt = prompt_seen["prompt"]
+    assert "Recent errors" in prompt and "ann@x.com" not in prompt and "specific error" not in prompt
+
+
+def test_answer_about_a_missing_error_says_so_without_calling_openai(client, monkeypatch):
+    monkeypatch.setattr(db_app, "generate_answer", lambda *a: pytest.fail("LLM should not be called"))
+    assert "can't find error #99" in db_app.answer_bot_question("why?", error_id=99)
+
+
+def test_a_reply_is_matched_even_if_the_slack_link_cannot_be_fetched(client, monkeypatch):
+    """The thread is linked as soon as the alert is posted; the permalink is only for the dashboard."""
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    run_real_alert(monkeypatch, 1, {"via": "bot", "channel": "C1", "ts": "5.0"}, permalink=None)
+    assert db_app.find_alert_error("C1", "5.0") == 1
+
+
+def test_quoted_values_in_questions_are_masked_and_empty_errors_dont_break_answers(client, prompt_seen):
+    with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
+        cur.execute("INSERT INTO error_logs (error_code, error_message, source) VALUES ('X', '', 'test')")
+    db_app.answer_bot_question("why did '4111-1111-1111-1111' fail?",
+                               history=[{"role": "user", "content": "card '4111-1111-1111-1111'"}])
+    assert "4111" not in prompt_seen["prompt"]
+
+
+def test_an_error_from_before_fingerprints_is_not_called_unseen(client, prompt_seen):
+    with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
+        cur.execute("INSERT INTO error_logs (error_code, error_message, source) VALUES ('X', 'old error', 'test')")
+    db_app.answer_bot_question("why?", error_id=1)
+    assert "seen 1 time(s)" in prompt_seen["prompt"]
