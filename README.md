@@ -63,23 +63,29 @@ Adding another source, such as application exceptions or a terminal or log strea
 ## What an alert looks like
 
 ```
-Self-Heal  APP
-🟠 Lock Contention · MEDIUM
-💬 Reply in this thread to ask questions about this error
-🔁 Retried 2× automatically: still failing
-✅ Fixed before (Nov 21, Ann): "killed a long-running report query"
-Source: add_employee          Error code: LOCK_NOT_AVAILABLE
-Auto-fixable: Yes             Severity: Medium
-What happened:
-  Table lock detected while inserting employee (...): canceling statement due to lock timeout
-🔁 Seen 3× since Nov 28 14:02
-Analysis:
-  • <likely cause> • <how to find the blocking session> • <fix>
-[✅ Resolved] [📊 Open in dashboard]
+🟠 Employee table locked during insert · Medium
+┃ Cause  Another transaction held a lock on the employee table.
+┃ Check  Find the blocking session: SELECT pid, query FROM pg_stat_activity WHERE …
+┃ Fix    • Keep long-running transactions short
+┃        • Retry the insert once the lock clears
+┃
+┃  Table lock detected while inserting employee (…): canceling statement due to lock timeout
+┃
+┃ Seen 4× since Nov 28 · Retried 3×, still failing
+┃ ✅ Fixed before by Ann on Nov 21: "killed a long-running report query"      ← opens that thread
+┃ Similar: #12 Table locked while listing employees                          ← opens #12's thread
+┃ [Resolve]  [Full error]  [Dashboard]
+┃ #42 · Lock contention · Reply in this thread to ask the bot anything
 
    └ Engineer:  how do I find which session is holding the lock?
-   └ Self-Heal: Run SELECT pid, query FROM pg_stat_activity WHERE ... 
+   └ Self-Heal: Run SELECT pid, query FROM pg_stat_activity WHERE …
 ```
+
+- **Title:** written by the LLM (at most 60 characters), with a rule-based fallback such as "Lock contention in add_employee". It is shown once and is also the phone notification. The dot shows severity and turns into ✅ when the alert is resolved.
+- **Cause and fix come first,** in a fixed format (Cause, an optional Check, 1–3 Fix steps, an optional code snippet), so every alert reads the same way. A reply that ignores the format is shown as it is.
+- **The error itself** is shortened to its first line and DETAIL line. **Full error** opens a popup, visible only to whoever clicked, with the complete unmasked error and its details (source, time, codes, tries, how often it was seen).
+- **Links stay in Slack:** "Fixed before" and "Similar" open the earlier alert's thread, or the dashboard when there isn't one.
+- **Recovered notes** (🩹) and resolved alerts (✅) use the same layout. Alerts sent through the backup webhook leave out Resolve, Full error and the reply hint, since no bot is there to handle them.
 
 ## How it works
 
@@ -105,7 +111,7 @@ graph LR
 2. **Classify.** PostgreSQL attaches a standard five-character SQLSTATE code to every error (for example `23505` for a duplicate key, `55P03` for a lock timeout). The code is looked up in a table to get the category and severity. If an error has no code, a fallback matches whole words in the message.
 3. **Build the prompt.** Each category has its own prompt, such as "You are a database expert specializing in data integrity", so a lock error and a permissions error get different advice.
 4. **Find similar past errors.** The error text, with email addresses, quoted values and empty (`None`) fields masked, is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. This lookup happens *before* the new error is stored, so an error is never matched against itself. Matches are kept only if their squared L2 distance is 0.5 or less. In testing, the same error with different values scored 0.0, closely related errors 0.3 to 0.4, different errors on the same table 0.6 and up, and unrelated text 1.9 and up. If nothing passes, the LLM answers from its own knowledge.
-5. **Explain.** The error and any matching past errors go to the chat model through a LangChain pipeline, with a prompt that asks for a short Slack-sized answer.
+5. **Explain.** The error, any matching past errors and past fixes go to the chat model through a LangChain pipeline. The prompt sets an expert persona and focus for the category and asks for the fixed alert format (title, cause, optional check, fix steps, optional code).
 6. **Alert.** The answer is converted from Markdown to Slack formatting and posted by the @SelfHeal bot. Where it was posted is saved on the error's row. If the bot can't post (no token, or a Slack API failure), the incoming webhook posts the alert instead, so it isn't lost; replies to that one aren't answered. Steps 4 to 6 run in a background thread, so the request that hit the error gets its response immediately. The error is then added to FAISS (once per distinct error), so the next similar error has more to draw on.
 7. **Answer follow-ups.** The bot keeps a connection open to Slack (Socket Mode, so no public URL is needed). A reply in an alert's thread is matched to its error through the saved message ID. In any other thread the bot answers only if it was mentioned or has already answered there, so a conversation continues without repeating the mention. The bot posts "Looking into it…", builds a prompt from the error, the thread so far, the database schema, recent errors and past fixes, and replaces the placeholder with the answer. It ignores its own messages, edits and other threads, answers an event Slack resends only once, and lets each person ask 5 questions a minute.
 8. **Resolve.** The Resolved button opens a popup; on submit the resolution (who, when, the note) is saved in a `resolutions` table and linked to the alert's error and the repeats grouped under it. Older occurrences, which had their own alerts, are not touched. The alert is updated in place and the thread is told. Past resolutions are looked up by the error's fingerprint (same error) and through the similar errors found in step 4, and their notes, masked, go into the LLM's context.

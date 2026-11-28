@@ -250,8 +250,8 @@ from error_utils import build_slack_payload
 
 
 def alert_message():
-    payload = build_slack_payload("DUPLICATE_DATA", "LOW", False, "DUPLICATE_KEY", "add_employee", "dup",
-                                  "explained", resolve_error_id=7, dashboard_link="http://x/?error=7")
+    payload = build_slack_payload(category="DUPLICATE_DATA", severity="LOW", error_msg="dup", analysis="explained",
+                                  source="add_employee", error_id=7, dashboard_link="http://x/?error=7", interactive=True)
     return {"ts": ALERT_TS, "text": payload["text"], "attachments": payload["attachments"]}
 
 
@@ -288,6 +288,7 @@ def test_submitting_saves_the_fix_updates_the_alert_and_tells_the_thread():
     assert bot.resolved == [(7, "U1", "sid", "added an email check")]
     update = bot.client.updates[0]
     assert update["ts"] == ALERT_TS and update["attachments"][0]["color"] == "#2EB67D"
+    assert update["text"].startswith("✅ ") and update["text"].endswith("· Resolved")      # the dot becomes a tick
     assert "'resolve'" not in str(update["attachments"]) and "added an email check" in str(update["attachments"])
     reply = bot.client.posts[-1]
     assert reply["thread_ts"] == ALERT_TS and "<@U1>" in reply["text"] and "added an email check" in reply["text"]
@@ -310,3 +311,39 @@ def test_resolving_without_a_resolve_function_does_nothing_instead_of_crashing()
     bot.resolve_fn = None
     bot.submit_resolve(submitted_view(bot, "x"), {"id": "U1", "name": "sid"})
     assert bot.client.updates == [] and "isn't available" in bot.client.posts[-1]["text"]
+
+
+
+# --- The Full error button ---------------------------------------------------------------------
+
+def make_details_bot(details):
+    client = FakeClient()
+    bot = SelfHealBot(client, BOT, lambda q, e, h: "", lambda ch, ts: None, executor=SyncExecutor(),
+                      details_fn=lambda error_id: details.get(error_id))
+    return bot
+
+
+def test_full_error_opens_a_popup_with_the_real_error():
+    details = {57: {"id": 57, "error_message": "null value in column \"name\"\nDETAIL: Failing row contains (57, null, p@x.com)",
+                    "source": "add_employee", "created_at": "Nov 28, 2:02 PM", "category": "CONSTRAINT_VIOLATION",
+                    "severity": "MEDIUM", "error_code": "NOT_NULL_VIOLATION", "pgcode": "23502", "attempts": 1,
+                    "auto_fixable": False, "recovered": False, "seen": 1}}
+    bot = make_details_bot(details)
+    bot.open_full_error("trig-9", "57")
+    opened = bot.client.views[0]
+    assert opened["trigger_id"] == "trig-9" and opened["view"]["title"]["text"] == "Error #57"
+    assert "p@x.com" in str(opened["view"]) and bot.client.posts == []        # only the clicker sees it
+
+
+def test_full_error_for_a_missing_error_says_so():
+    bot = make_details_bot({})
+    bot.open_full_error("trig-9", "99")
+    assert "can't find error #99" in str(bot.client.views[0]["view"])
+
+
+def test_full_error_when_the_database_is_down_says_so():
+    def down(error_id):
+        raise RuntimeError("database pool busy")
+    bot = SelfHealBot(FakeClient(), BOT, lambda q, e, h: "", lambda ch, ts: None, executor=SyncExecutor(), details_fn=down)
+    bot.open_full_error("trig-9", "5")
+    assert "can't load error #5" in str(bot.client.views[0]["view"])

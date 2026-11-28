@@ -270,9 +270,9 @@ def webhook(monkeypatch):
     return sent
 
 
-def alert_payload():
-    return db_app.build_slack_payload("DUPLICATE_DATA", "LOW", True, "DUPLICATE_KEY", "add_employee",
-                                      "duplicate key", "explained", reply_hint=True, resolve_error_id=7)
+def alert_payload(interactive=True):
+    return db_app.build_slack_payload(category="DUPLICATE_DATA", severity="LOW", error_msg="duplicate key",
+                                      analysis="explained", source="add_employee", error_id=7, interactive=interactive)
 
 
 def test_bot_posts_the_alert_and_reports_where(monkeypatch, webhook):
@@ -283,17 +283,16 @@ def test_bot_posts_the_alert_and_reports_where(monkeypatch, webhook):
     assert post == {"via": "bot", "channel": "C1", "ts": "1700000000.000100"}
     assert db_app.slack_permalink("C1", "1700000000.000100") == "https://slackers.slack.com/archives/C1/p1700000000000100"
     assert bot.posted[0]["channel"] == "#all-slackers" and webhook == []
-    hint = [b for b in bot.posted[0]["attachments"][0]["blocks"] if b.get("block_id") == "reply_hint"]
-    assert hint, "a bot alert tells people they can reply in its thread"
+    assert "Reply in this thread" in str(bot.posted[0]["attachments"]), "a bot alert invites replies"
 
 
-def test_webhook_takes_over_when_the_bot_fails_and_drops_the_reply_hint(monkeypatch, webhook):
+def test_webhook_takes_over_with_its_own_version_when_the_bot_fails(monkeypatch, webhook):
     monkeypatch.setattr(db_app, "slack_client", FakeWebClient(fail=True))
     monkeypatch.setattr(db_app, "SLACK_CHANNEL", "#all-slackers")
-    assert db_app.send_slack_message(alert_payload()) == {"via": "webhook"}
-    blocks = webhook[0]["attachments"][0]["blocks"]
-    assert blocks and not [b for b in blocks if b.get("block_id") == "reply_hint"]   # nobody would answer a reply
-    assert "'resolve'" not in str(blocks)                                            # nor handle a button click
+    assert db_app.send_slack_message(alert_payload(), alert_payload(interactive=False)) == {"via": "webhook"}
+    blocks = str(webhook[0]["attachments"][0]["blocks"])
+    assert "Reply in this thread" not in blocks                                      # nobody would answer a reply
+    assert "'resolve'" not in blocks and "full_error" not in blocks                   # nor handle a button click
 
 
 def test_without_a_bot_token_alerts_use_the_webhook(monkeypatch, webhook):
@@ -316,7 +315,7 @@ def run_real_alert(monkeypatch, error_id, post_result, permalink=None):
     monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: [])
     monkeypatch.setattr(db_app, "index_error", lambda text, source: True)
     monkeypatch.setattr(db_app, "generate_answer", lambda q, c: "explained")
-    monkeypatch.setattr(db_app, "send_slack_message", lambda payload: post_result)
+    monkeypatch.setattr(db_app, "send_slack_message", lambda payload, webhook_payload=None: post_result)
     REAL_ANALYZE_AND_ALERT("DUPLICATE_DATA", "LOW", True, "DUPLICATE_KEY", "add_employee",
                            "duplicate key value violates unique constraint", error_id, "fp")
 
@@ -499,8 +498,9 @@ def capture_alert(monkeypatch, similar=()):
     seen = {}
     monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: list(similar))
     monkeypatch.setattr(db_app, "index_error", lambda text, source: True)
-    monkeypatch.setattr(db_app, "generate_answer", lambda q, c: seen.update(prompt=q, context=c) or "explained")
-    monkeypatch.setattr(db_app, "send_slack_message", lambda payload: seen.update(payload=payload) or {"via": "webhook"})
+    monkeypatch.setattr(db_app, "generate_answer", lambda q, c: seen.update(prompt=q, context=c) or seen.get("reply", "explained"))
+    monkeypatch.setattr(db_app, "send_slack_message", lambda payload, webhook_payload=None:
+                        seen.update(payload=payload, webhook_payload=webhook_payload) or {"via": "webhook"})
     return seen
 
 
@@ -579,3 +579,95 @@ def test_bot_answers_even_if_past_fixes_cannot_be_loaded(client, prompt_seen, mo
         raise RuntimeError("relation resolutions does not exist")
     monkeypatch.setattr(db_app, "fixes_context", broken)
     assert db_app.answer_bot_question("what broke today?") == "the answer"
+
+
+
+# --- The new alert template ------------------------------------------------------------------
+
+AI_REPLY = """Title: Duplicate email in add_employee
+Cause: An employee with this email already exists.
+Fix:
+- Check for the email before inserting"""
+
+
+def analyze(monkeypatch, error_id, msg, fp=None, reply=AI_REPLY, similar=()):
+    seen = capture_alert(monkeypatch, similar=similar)
+    seen["reply"] = reply
+    REAL_ANALYZE_AND_ALERT("DUPLICATE_DATA", "LOW", False, "DUPLICATE_KEY", "add_employee", msg, error_id,
+                           fp or db_app.fingerprint(msg))
+    return seen
+
+
+DUP = 'duplicate key value violates unique constraint "employee_email_key"\nDETAIL:  Key (email)=(ann@x.com) already exists.'
+
+
+def test_the_alert_uses_the_ai_title_and_stores_it(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: [])
+    seen = analyze(monkeypatch, 1, DUP)
+    assert seen["payload"]["text"] == "🟡 *Duplicate email in add_employee* · Low"
+    assert "*Cause*" in str(seen["payload"]) and "ann@x.com" in str(seen["payload"])        # Slack shows the real value
+    assert "Title:" in seen["prompt"] and "Cause:" in seen["prompt"]                          # the AI was asked for the format
+    assert client.get("/api/errors/1").get_json()["title"] == "Duplicate email in add_employee"
+
+
+def test_without_the_ai_the_title_comes_from_the_rules(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    seen = capture_alert(monkeypatch)
+    def down(q, c):
+        raise RuntimeError("OpenAI is down")
+    monkeypatch.setattr(db_app, "generate_answer", down)
+    REAL_ANALYZE_AND_ALERT("DUPLICATE_DATA", "LOW", False, "DUPLICATE_KEY", "add_employee", DUP, 1, db_app.fingerprint(DUP))
+    assert seen["payload"]["text"] == "🟡 *Duplicate data in add_employee* · Low"
+    assert "unavailable" in str(seen["payload"])
+
+
+def test_the_bot_and_webhook_versions_differ_only_in_bot_parts(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    seen = analyze(monkeypatch, 1, DUP)
+    bot, hook = str(seen["payload"]), str(seen["webhook_payload"])
+    assert "full_error" in bot and "'resolve'" in bot and "Reply in this thread" in bot
+    assert "full_error" not in hook and "'resolve'" not in hook and "Reply in this thread" not in hook
+    assert seen["payload"]["text"] == seen["webhook_payload"]["text"]
+
+
+def test_fixed_before_links_to_the_resolved_alerts_thread_or_the_dashboard(client, monkeypatch):
+    three_duplicates_two_alerts(client, monkeypatch)
+    db_app.link_alert(2, "C1", "2.0"); db_app.save_alert_permalink(2, "https://s/p2")
+    db_app.resolve_alert(2, "U1", "sid", "added a check")
+    real_msg = client.get("/api/errors/3").get_json()["error_message"]       # exactly what PostgreSQL said
+    seen = analyze(monkeypatch, 3, real_msg)
+    assert "<https://s/p2|Fixed before> by sid" in str(seen["payload"])
+
+    with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:                    # an alert that never reached Slack
+        cur.execute("UPDATE error_logs SET slack_permalink = NULL")
+    seen = analyze(monkeypatch, 3, real_msg)
+    assert f"<{db_app.APP_URL}/?error=2|Fixed before>" in str(seen["payload"])
+
+
+def test_similar_errors_link_to_their_thread_with_their_title(client, monkeypatch):
+    other = 'null value in column "name" violates not-null constraint'
+    with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
+        cur.execute("INSERT INTO error_logs (error_code, error_message, source, fingerprint, title, slack_permalink) "
+                    "VALUES ('NOT_NULL_VIOLATION', %s, 'add_employee', %s, 'Missing name when adding', 'https://s/p1')",
+                    (other, db_app.fingerprint(other)))
+    seen = analyze(monkeypatch, None, DUP, similar=[db_app.normalize_error(other)])
+    assert "Similar: <https://s/p1|#1 Missing name when adding>" in str(seen["payload"])
+
+
+def test_full_error_details_for_the_popup(client):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com"); add(client, name="D", email="ann@x.com")
+    d = db_app.error_details(2)
+    assert d["id"] == 2 and "ann@x.com" in d["error_message"] and d["seen"] == 2 and d["pgcode"] == "23505"
+    assert d["category"] == "DUPLICATE_DATA" and d["auto_fixable"] is False and d["attempts"] == 1
+    assert db_app.error_details(99) is None
+
+
+def test_a_similar_link_shows_the_number_of_the_alert_it_opens(client):
+    other = 'null value in column "name" violates not-null constraint'
+    with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
+        for permalink in ("https://s/p1", None):                          # #1 alerted, #2 a grouped repeat
+            cur.execute("INSERT INTO error_logs (error_code, error_message, source, fingerprint, slack_permalink) "
+                        "VALUES ('X', %s, 's', %s, %s)", (other, db_app.fingerprint(other), permalink))
+    [(sid, _, url)] = db_app.similar_errors("something else", [db_app.normalize_error(other)])
+    assert (sid, url) == (1, "https://s/p1")

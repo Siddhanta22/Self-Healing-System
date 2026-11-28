@@ -20,7 +20,7 @@ from contextlib import contextmanager
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from error_utils import (categorize_error, normalize_error, slack_escape, markdown_to_slack, clip_for_slack, fingerprint,
+from error_utils import (categorize_error, normalize_error, fingerprint,
                          build_slack_payload, build_recovered_payload)
 
 # Port 5000 is taken by AirPlay Receiver on macOS, so default to 5001.
@@ -59,13 +59,13 @@ def json_errors_for_api(e):
         return jsonify({"error": e.description or e.name}), e.code
     return e
 
-def send_slack_message(message):
+def send_slack_message(message, webhook_message=None):
     """Post an alert. `message` is plain text or a ready Slack payload (dict with blocks).
 
     The bot posts it when configured, so replies in its thread reach @SelfHeal; if that fails
-    (no token, expired token, Slack API trouble) the webhook posts it instead, so the alert
-    isn't lost. Returns {"via": "bot", "channel", "ts"}, {"via": "webhook"}, or None when
-    neither got through."""
+    (no token, expired token, Slack API trouble) the webhook posts `webhook_message` instead
+    (the same alert without the parts only the bot can handle), so the alert isn't lost.
+    Returns {"via": "bot", "channel", "ts"}, {"via": "webhook"}, or None when neither got through."""
     payload = message if isinstance(message, dict) else {"text": message}
     print("📣 Sending to Slack…", payload.get("text", "")[:200].replace("\n", " "))
     if slack_client:
@@ -75,7 +75,8 @@ def send_slack_message(message):
             return {"via": "bot", "channel": r["channel"], "ts": r["ts"]}
         except Exception as e:
             print("Bot could not post the alert; falling back to the webhook:", e)
-    return {"via": "webhook"} if _post_to_webhook(_without_reply_hint(payload)) else None
+    fallback = webhook_message if webhook_message is not None else payload
+    return {"via": "webhook"} if _post_to_webhook(fallback) else None
 
 def slack_permalink(channel, ts):
     """The https link to a bot message (for the dashboard's "Open in Slack"), or None."""
@@ -84,24 +85,6 @@ def slack_permalink(channel, ts):
     except Exception as e:
         print("Could not get the alert's Slack link:", e)
         return None
-
-def _without_reply_hint(payload):
-    """A webhook post has no bot behind it, so "reply in this thread" would go unanswered and
-    a Resolved click would reach nobody: drop both."""
-    if "attachments" not in payload:
-        return payload
-    def keep(blocks):
-        out = []
-        for b in blocks:
-            if b.get("block_id") == "reply_hint":
-                continue
-            if b.get("type") == "actions":
-                b = {**b, "elements": [e for e in b.get("elements", []) if e.get("action_id") != "resolve"]}
-                if not b["elements"]:
-                    continue
-            out.append(b)
-        return out
-    return {**payload, "attachments": [{**a, "blocks": keep(a.get("blocks", []))} for a in payload["attachments"]]}
 
 def _post_to_webhook(payload) -> bool:
     """Post with a timeout, one retry on a network error or 5xx/429, and a check of the
@@ -120,116 +103,40 @@ def _post_to_webhook(payload) -> bool:
             print(f"Slack webhook failed (attempt {attempt}):", e)
     return False
 
-def get_category_specific_prompt(category: str, error_msg: str):
-    """Provide tailored prompts for different error types"""
-    
-    prompts = {
-        "DUPLICATE_DATA": f"""
-        You are a database expert specializing in data integrity. This is a duplicate data error: {error_msg}
-        
-        Provide a comprehensive response including:
-        1. Clear explanation of why this duplicate key violation occurred
-        2. Immediate fix options (check existing data, suggest unique values, handle gracefully)
-        3. Prevention strategy (input validation, database constraints, application logic)
-        4. Business impact assessment and best practices
-        5. Code examples for handling duplicates in the application
-        
-        Be specific and actionable. Focus on both immediate resolution and long-term prevention.
-        """,
-        
-        "CONNECTION_ISSUE": f"""
-        You are a database administrator with expertise in infrastructure. This is a connection error: {error_msg}
-        
-        Provide a detailed analysis including:
-        1. Root cause analysis of the connection failure
-        2. Immediate troubleshooting steps (check network, credentials, firewall)
-        3. Infrastructure recommendations (connection pooling, retry logic, monitoring)
-        4. Monitoring and alerting suggestions
-        5. Performance optimization tips for database connections
-        
-        Focus on both immediate resolution and system reliability improvements.
-        """,
-        
-        "LOCK_CONTENTION": f"""
-        You are a database performance expert. This is a locking issue: {error_msg}
-        
-        Provide expert guidance including:
-        1. Why locks are happening (concurrent transactions, long-running queries)
-        2. Short-term workarounds (retry logic, timeout adjustments)
-        3. Long-term optimization strategies (query optimization, indexing, transaction design)
-        4. Query performance tips and best practices
-        5. Monitoring queries to identify lock patterns
-        
-        Emphasize both immediate fixes and performance improvements.
-        """,
-        
-        "PERMISSION_ERROR": f"""
-        You are a database security expert. This is a permission error: {error_msg}
-        
-        Provide security-focused guidance including:
-        1. Analysis of the permission/access issue
-        2. Immediate resolution steps (check user roles, grant permissions)
-        3. Security best practices (principle of least privilege, role-based access)
-        4. Audit and monitoring recommendations
-        5. Long-term security strategy
-        
-        Focus on both immediate access restoration and security hardening.
-        """,
-        
-        "QUERY_SYNTAX": f"""
-        You are a SQL expert. This is a query syntax error: {error_msg}
-        
-        Provide technical guidance including:
-        1. Analysis of the syntax issue
-        2. Corrected query examples
-        3. Common SQL pitfalls and how to avoid them
-        4. Query optimization tips
-        5. Best practices for SQL development
-        
-        Be technical but clear, with practical examples.
-        """,
-        
-        "CONSTRAINT_VIOLATION": f"""
-        You are a database design expert. This is a constraint violation: {error_msg}
-        
-        Provide comprehensive guidance including:
-        1. Analysis of the constraint violation
-        2. Immediate resolution options
-        3. Database design best practices
-        4. Data integrity strategies
-        5. Application-level validation recommendations
-        
-        Focus on both immediate fixes and robust data modeling.
-        """,
-        
-        "RESOURCE_EXHAUSTION": f"""
-        You are a database performance and infrastructure expert. This is a resource exhaustion error: {error_msg}
-        
-        Provide expert analysis including:
-        1. Root cause analysis of resource exhaustion
-        2. Immediate mitigation strategies
-        3. Infrastructure scaling recommendations
-        4. Query optimization for resource efficiency
-        5. Monitoring and alerting for resource usage
-        
-        Emphasize both immediate relief and long-term scalability.
-        """,
-        
-        "UNKNOWN": f"""
-        You are a general database expert. This is an unknown error: {error_msg}
-        
-        Provide comprehensive guidance including:
-        1. General analysis and possible causes
-        2. Systematic debugging approach
-        3. When to escalate to senior team members
-        4. Documentation and logging recommendations
-        5. General troubleshooting best practices
-        
-        Be thorough and methodical in your approach.
-        """
-    }
-    
-    return prompts.get(category, prompts["UNKNOWN"])
+# What each category's analysis should pay attention to. The reply format is the same for all.
+CATEGORY_FOCUS = {
+    "DUPLICATE_DATA": ("a database expert specializing in data integrity",
+                       "why the duplicate happened and how the application should prevent or handle it"),
+    "CONNECTION_ISSUE": ("a database administrator with expertise in infrastructure",
+                         "network, credentials, server state and connection pooling"),
+    "LOCK_CONTENTION": ("a database performance expert",
+                        "which transaction holds the lock, how to find it, and how to keep transactions short"),
+    "PERMISSION_ERROR": ("a database security expert",
+                         "which role lacks which privilege, granted with least privilege"),
+    "QUERY_SYNTAX": ("a SQL expert", "the exact mistake in the query and the corrected query"),
+    "CONSTRAINT_VIOLATION": ("a database design expert",
+                             "which constraint failed, which input broke it, and where to validate"),
+    "RESOURCE_EXHAUSTION": ("a database performance and infrastructure expert",
+                            "which resource ran out, immediate relief, and what to monitor"),
+    "UNKNOWN": ("a general database expert", "the most likely causes and a systematic way to narrow them down"),
+}
+
+# The alert reads this format (error_utils.parse_analysis); a reply that ignores it is shown as is.
+ALERT_FORMAT = """Reply in exactly this format, plain text, nothing before or after it:
+Title: <what went wrong in plain English, at most 60 characters, e.g. "Duplicate email in add_employee">
+Cause: <one sentence: why it happened>
+Check: <one line, only if something must be diagnosed before fixing; otherwise leave this line out>
+Fix:
+- <the most useful step>
+- <a second step, only if needed>
+- <a third step, only if needed>
+Code: <only if a short snippet clearly helps; then a fenced code block on the next lines; otherwise leave this out>
+Keep it specific to this error and short enough to read in a Slack message."""
+
+def get_category_specific_prompt(category: str, error_msg: str) -> str:
+    persona, focus = CATEGORY_FOCUS.get(category, CATEGORY_FOCUS["UNKNOWN"])
+    return (f"You are {persona}. A production error just happened:\n{error_msg}\n\n"
+            f"Focus on {focus}.\n\n{ALERT_FORMAT}")
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +183,8 @@ def init_schema():
             cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS recovered BOOLEAN NOT NULL DEFAULT FALSE;")
             # A repeat held back by alert grouping points at the error whose alert covers it
             cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS alert_id INTEGER;")
+            # The alert's title (the AI's, or the rule-based fallback), reused for "Similar" links
+            cur.execute("ALTER TABLE error_logs ADD COLUMN IF NOT EXISTS title TEXT;")
             cur.execute("""CREATE TABLE IF NOT EXISTS resolutions (
                                id SERIAL PRIMARY KEY,
                                alert_error_id INTEGER NOT NULL,   -- the error whose alert was resolved
@@ -351,6 +260,38 @@ def resolve_alert(error_id: int, user_id: str, user_name: str, note: str) -> boo
 def error_status(row) -> str:
     """recovered (a retry fixed it), resolved (someone did), or open."""
     return "recovered" if row['recovered'] else "resolved" if row['resolution_id'] else "open"
+
+_TITLE_TEXT_RE = re.compile(r"^\S+ \*(.*)\* · \w+$")
+
+def save_alert_title(error_id: int, alert_text: str):
+    """Keep the alert's title (from "🟠 *Title* · Medium") for "Similar" links and the dashboard."""
+    m = _TITLE_TEXT_RE.match(alert_text)
+    if not m:
+        return
+    title = m.group(1).replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    try:
+        with pooled_conn() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE error_logs SET title = %s WHERE id = %s;", (title, error_id))
+            conn.commit()
+    except Exception as e:
+        print("Could not save the alert title:", e)
+
+def error_details(error_id: int):
+    """Everything the Full error popup shows, or None if the error doesn't exist."""
+    with pooled_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+        cur.execute("SELECT * FROM error_logs WHERE id = %s;", (error_id,))
+        row = cur.fetchone()
+        if not row:
+            return None
+        seen = 1
+        if row['fingerprint']:
+            cur.execute("SELECT count(*) FROM error_logs WHERE fingerprint = %s;", (row['fingerprint'],))
+            seen = cur.fetchone()[0]
+    category, severity, auto_fixable = categorize_error(row['error_message'], row['error_code'], row['pgcode'])
+    return {"id": row['id'], "error_message": row['error_message'], "source": row['source'] or "unknown",
+            "created_at": f"{row['created_at']:%b %d, %I:%M %p}", "category": category, "severity": severity,
+            "error_code": row['error_code'] or "UNEXPECTED_EXCEPTION", "pgcode": row['pgcode'],
+            "attempts": row['attempts'], "auto_fixable": auto_fixable, "recovered": row['recovered'], "seen": seen}
 
 def save_alert_permalink(error_id: int, permalink: str):
     with pooled_conn() as conn, conn.cursor() as cur:
@@ -440,18 +381,26 @@ def retrieve_context(query: str, k: int = 4) -> str:
     """The same, as one string for the prompt ("" if none are close enough)."""
     return "\n\n".join(retrieve_docs(query, k))
 
-def describe_similar(safe_msg: str, similar_texts: list):
-    """The most-seen earlier error that is similar to, but not the same as, this one.
-    Returns (first_line, times_seen, last_seen) or None."""
+def error_link(error_id, permalink=None) -> str:
+    """Where a link to an error should go: its Slack thread when it has one, else the dashboard."""
+    return permalink or f"{APP_URL}/?error={error_id}"
+
+def similar_errors(safe_msg: str, similar_texts: list, limit: int = 2) -> list:
+    """Up to `limit` earlier errors similar to, but not the same as, this one, most seen first:
+    (id, summary, url). The summary is the alert's title when it had one."""
     others = {fingerprint(t): t for t in similar_texts if t != safe_msg}
     if not others:
-        return None
-    rows = db_fetch("SELECT fingerprint, count(*), max(created_at) FROM error_logs "
-                    "WHERE fingerprint = ANY(%s) GROUP BY fingerprint ORDER BY count(*) DESC LIMIT 1", (list(others),))
-    if not rows:
-        return None
-    fp, n, last = rows[0]
-    return others[fp].splitlines()[0], n, last
+        return []
+    rows = db_fetch(
+        "SELECT fingerprint, count(*), "
+        # the number shown must be the error whose thread the link opens
+        "COALESCE((array_agg(id ORDER BY id DESC) FILTER (WHERE slack_permalink IS NOT NULL))[1], max(id)), "
+        "(array_agg(slack_permalink ORDER BY id DESC) FILTER (WHERE slack_permalink IS NOT NULL))[1], "
+        "(array_agg(title ORDER BY id DESC) FILTER (WHERE title IS NOT NULL))[1] "
+        "FROM error_logs WHERE fingerprint = ANY(%s) GROUP BY fingerprint ORDER BY count(*) DESC LIMIT %s;",
+        (list(others), limit))
+    return [(latest, title or others[fp].splitlines()[0][:70], error_link(latest, permalink))
+            for fp, n, latest, permalink, title in rows]
 
 def index_error(text: str, source: str) -> bool:
     """Add a normalized error to the index unless an identical one is already there."""
@@ -478,13 +427,6 @@ def generate_answer(question: str, context: str) -> str:
 # ---------------------------------------------------------------------------
 # Error handling: classify, then analyse + alert in the background
 # ---------------------------------------------------------------------------
-SLACK_BREVITY_NOTE = (
-    "\n\nIMPORTANT: this reply goes into a Slack alert and overrides any instruction above to be "
-    "comprehensive or to cover several numbered sections. Write at most 100 words: two or three short "
-    "bullets on the cause and the fix, no headings, no business-impact section, and a code snippet "
-    "only if it is essential."
-)
-
 # Repeats of the same error (same fingerprint) are logged every time but only
 # alerted once per window; the next alert reports how many were held back. State
 # is in memory, so a restart starts a fresh window. 0 disables grouping.
@@ -530,9 +472,11 @@ def past_fixes(fingerprints, limit=3) -> list:
     fps = [f for f in dict.fromkeys(fingerprints) if f]
     if not fps:
         return []
-    rows = db_fetch("SELECT resolved_at, resolved_by_name, note, fingerprint FROM resolutions "
-                    "WHERE fingerprint = ANY(%s) ORDER BY resolved_at DESC, id DESC LIMIT %s;", (fps, limit))
-    return [{"at": at, "by": by or "someone", "note": note or "", "fingerprint": fp} for at, by, note, fp in rows]
+    rows = db_fetch("SELECT r.resolved_at, r.resolved_by_name, r.note, r.fingerprint, r.alert_error_id, e.slack_permalink "
+                    "FROM resolutions r LEFT JOIN error_logs e ON e.id = r.alert_error_id "
+                    "WHERE r.fingerprint = ANY(%s) ORDER BY r.resolved_at DESC, r.id DESC LIMIT %s;", (fps, limit))
+    return [{"at": at, "by": by or "someone", "note": note or "", "fingerprint": fp,
+             "url": error_link(alert_id, permalink)} for at, by, note, fp, alert_id, permalink in rows]
 
 def fixes_context(fp, similar_texts) -> tuple:
     """(fixes for this same error, prompt text describing them and fixes for similar errors).
@@ -554,29 +498,24 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
                        error_id=None, fp=None, held_back=0, attempts=1):
     try:
         safe_msg = normalize_error(error_msg)   # no emails / row values sent to OpenAI or stored
-        context, history_lines, same_fixes = "", [], []
+        seen, analysis, similar_links, same_fixes = "", None, [], []
         try:
             count, first_seen = db_fetch("SELECT count(*), min(created_at) FROM error_logs WHERE fingerprint = %s", (fp,))[0]
             if count > 1:
-                line = f"🔁 *Seen {count}×* since {slack_time(first_seen)}"
+                seen = f"Seen {count}× since {slack_time(first_seen)}"
                 if held_back:
-                    line += f" · {held_back} repeat alert{'s' if held_back != 1 else ''} held back"
-                history_lines.append(line)
+                    seen += f" · {held_back} repeat alert{'s' if held_back != 1 else ''} held back"
             else:
-                history_lines.append("🆕 *First time this error has been seen*")
+                seen = "First time this error has been seen"
         except Exception as e:
             print("Could not load occurrence history:", e)
-        explanation = "_Automated analysis is unavailable right now; see the server logs._"
         try:
             # Look up similar past errors *before* indexing this one, or the
             # error would always be retrieved as its own "similar past error".
             similar = retrieve_docs(safe_msg)
             context = "\n\n".join(similar)
             try:
-                match = describe_similar(safe_msg, similar)
-                if match:
-                    text, n, last = match
-                    history_lines.append(f"🔎 *Similar past error:* `{slack_escape(text[:90])}` (seen {n}×, last {slack_time(last)})")
+                similar_links = similar_errors(safe_msg, similar)
             except Exception as e:
                 print("Could not describe similar errors:", e)
             try:
@@ -586,24 +525,22 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
             except Exception as e:
                 print("Could not load past fixes:", e)
             index_error(safe_msg, source)
-            explanation = clip_for_slack(markdown_to_slack(
-                generate_answer(get_category_specific_prompt(category, safe_msg) + SLACK_BREVITY_NOTE, context)))
+            analysis = generate_answer(get_category_specific_prompt(category, safe_msg), context)
         except Exception as e:
             print("Error analysis failed:", e)
 
-        suffix = f"?error={error_id}" if error_id else ""
-        post = send_slack_message(build_slack_payload(
-            category, severity, auto_fixable, error_code, source, error_msg, explanation,
-            history_lines=history_lines,
-            dashboard_link=f"{APP_URL}/{suffix}",
-            reply_hint=bool(error_id),          # a reply can only be matched to a logged error
-            attempts=attempts,
-            fixed_before=[(f"{f['at']:%b %d}", f["by"], f["note"]) for f in same_fixes],
-            resolve_error_id=error_id,          # dropped again if the webhook ends up posting it
-        ))
+        alert = dict(category=category, severity=severity, error_msg=error_msg, analysis=analysis, source=source,
+                     error_id=error_id, error_code=error_code, seen=seen, attempts=attempts,
+                     fixed_before=[(f"{f['at']:%b %d}", f["by"], f["note"], f["url"]) for f in same_fixes],
+                     similar=similar_links,
+                     dashboard_link=f"{APP_URL}/?error={error_id}" if error_id else f"{APP_URL}/")
+        payload = build_slack_payload(**alert, interactive=True)
+        if error_id:
+            save_alert_title(error_id, payload["text"])
+        post = send_slack_message(payload, build_slack_payload(**alert, interactive=False))
         if post and post["via"] == "bot" and error_id:
             # Link the thread first: a reply can arrive within a second of the alert appearing.
-            # The permalink only serves the dashboard, so it is fetched afterwards.
+            # The permalink only serves links to it, so it is fetched afterwards.
             link_alert(error_id, post["channel"], post["ts"])
             permalink = slack_permalink(post["channel"], post["ts"])
             if permalink:
@@ -611,11 +548,11 @@ def _analyze_and_alert(category, severity, auto_fixable, error_code, source, err
     except Exception as e:   # never let a background failure vanish silently
         print("Alert pipeline failed:", e)
 
-def _post_recovered(category, source, error_code, attempts, waited_seconds, error_msg, held_back=0):
+def _post_recovered(category, source, error_code, attempts, waited_seconds, error_msg, held_back=0, error_id=None):
     """The short note for an automatic retry that worked: no LLM call, so it costs nothing."""
     try:
         send_slack_message(build_recovered_payload(category, source, error_code, attempts, waited_seconds,
-                                                   error_msg, held_back, max_attempts=MAX_ATTEMPTS))
+                                                   error_msg, held_back, max_attempts=MAX_ATTEMPTS, error_id=error_id))
     except Exception as e:
         print("Recovered note failed:", e)
 
@@ -715,7 +652,7 @@ def record_recovery(error_code, error_msg, pgcode, source, attempts, waited_seco
         _link_to_alert(error_id, group_alert)
     else:
         _alert_executor.submit(_post_recovered, category, source, error_code, attempts, waited_seconds,
-                               error_msg, held_back)
+                               error_msg, held_back, error_id)
 
 def report_db_error(e: Exception, source: str, action: str, attempts: int = 1):
     """Log a database error, queue its alert and build the API response."""
@@ -1030,6 +967,7 @@ def api_get_error(error_id):
         "last_seen": stats['last'].isoformat() if stats else row['created_at'].isoformat(),
         "similar": similar,
         "slack_url": slack_url,                  # the alert's thread; None for webhook-only alerts
+        "title": row['title'],
         "status": error_status(row), "attempts": row['attempts'], "resolution": resolution,
     }), 200
 
@@ -1040,7 +978,8 @@ def start_slack_bot():
         return
     try:
         import slack_bot
-        slack_bot.start(SLACK_BOT_TOKEN, SLACK_APP_TOKEN, answer_bot_question, find_alert_error, resolve_alert)
+        slack_bot.start(SLACK_BOT_TOKEN, SLACK_APP_TOKEN, answer_bot_question, find_alert_error, resolve_alert,
+                        error_details)
     except Exception as e:
         print("⚠️  Could not connect @SelfHeal to Slack:", e)
 

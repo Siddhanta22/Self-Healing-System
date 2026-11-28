@@ -1,6 +1,7 @@
 import pytest
 from psycopg2 import errorcodes
-from error_utils import build_recovered_payload, mark_resolved, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint
+from error_utils import (build_recovered_payload, mark_resolved, parse_analysis, fallback_title, short_error,
+                         full_error_view, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint)
 
 
 @pytest.mark.parametrize("pgcode,expected", [
@@ -86,97 +87,182 @@ def test_fingerprint_ignores_values_but_not_the_error():
     assert a == b and a != c
 
 
-class TestSlackPayload:
-    def build(self, **kw):
-        args = dict(category="LOCK_CONTENTION", severity="MEDIUM", auto_fixable=False, error_code="LOCK_NOT_AVAILABLE",
-                    source="add_employee", error_msg="canceling statement due to lock timeout <b>",
-                    explanation="• check blockers", history_lines=["🔁 *Seen 3×*"],
-                    dashboard_link="http://x/?error=7")
-        args.update(kw)
-        return build_slack_payload(**args)
+# --- Reading the AI's analysis ------------------------------------------------------------------
 
-    def test_shape(self):
-        p = self.build()
-        assert p["text"].startswith("🟠 MEDIUM: Lock Contention:")        # notification fallback
-        att = p["attachments"][0]
-        assert att["color"] == "#F2711C"
-        kinds = [b["type"] for b in att["blocks"]]
-        assert kinds == ["header", "section", "section", "context", "divider", "section", "actions"]
-        assert att["blocks"][0]["text"]["text"] == "🟠 Lock Contention · MEDIUM"
-
-    def test_error_text_is_escaped_and_capped(self):
-        p = self.build(error_msg="<!channel> " + "x" * 9000)
-        text = p["attachments"][0]["blocks"][2]["text"]["text"]
-        assert "&lt;!channel&gt;" in text and len(text) < 2700          # Slack rejects sections over 3000 characters
-
-    def test_buttons_and_history_are_optional(self):
-        kinds = [b["type"] for b in self.build(history_lines=[], dashboard_link=None)["attachments"][0]["blocks"]]
-        assert "context" not in kinds and "actions" not in kinds
-
-    def test_button_links_to_the_error_on_the_dashboard(self):
-        actions = self.build()["attachments"][0]["blocks"][-1]["elements"]
-        assert [a["url"] for a in actions] == ["http://x/?error=7"]
-
-    def test_reply_hint_sits_under_the_title_where_slack_never_hides_it(self):
-        """Slack collapses long alerts behind "Show more"; a hint at the bottom went unseen."""
-        assert "reply_hint" not in str(self.build())
-        hint = self.build(reply_hint=True)["attachments"][0]["blocks"][1]
-        assert hint["block_id"] == "reply_hint" and "Reply in this thread" in hint["elements"][0]["text"]
+AI_REPLY = """Title: Employee table locked during insert
+Cause: Another transaction held a lock on the employee table.
+Check: Find the blocking session in pg_stat_activity.
+Fix:
+- Keep long-running transactions short
+- Retry the insert after the lock clears
+Code:
+```sql
+SELECT pid, query FROM pg_stat_activity WHERE wait_event_type = 'Lock';
+```"""
 
 
-class TestRetryAndResolveMessages:
-    def build(self, **kw):
-        args = dict(category="LOCK_CONTENTION", severity="MEDIUM", auto_fixable=True, error_code="LOCK_NOT_AVAILABLE",
-                    source="add_employee", error_msg="lock timeout", explanation="x", dashboard_link="http://x/?error=7")
-        args.update(kw)
-        return build_slack_payload(**args)
+def test_reads_the_fixed_format():
+    a = parse_analysis(AI_REPLY)
+    assert a["title"] == "Employee table locked during insert"
+    assert a["cause"] == "Another transaction held a lock on the employee table."
+    assert a["check"] == "Find the blocking session in pg_stat_activity."
+    assert a["fix"] == ["Keep long-running transactions short", "Retry the insert after the lock clears"]
+    assert "pg_stat_activity" in a["code"] and "```" not in a["code"]
 
-    def texts(self, payload):
-        return str(payload["attachments"][0]["blocks"])
 
-    def test_a_failed_retry_says_so_near_the_top(self):
-        blocks = self.build(attempts=3)["attachments"][0]["blocks"]
-        assert "Retried 2× automatically" in str(blocks[1]) and "still failing" in str(blocks[1])
-        assert "Retried" not in self.texts(self.build())                     # a single try says nothing
+def test_optional_parts_may_be_missing():
+    a = parse_analysis("Title: Duplicate email\nCause: The email exists.\nFix:\n- Check first")
+    assert a["check"] is None and a["code"] is None and a["fix"] == ["Check first"]
 
-    def test_past_fixes_are_shown(self):
-        p = self.build(fixed_before=[("Nov 28", "Siddhanta", "added email check <before> insert"), ("Nov 2", "Ann", "")])
-        text = self.texts(p)
-        assert "Fixed before" in text and "added email check &lt;before&gt; insert" in text and "Siddhanta" in text
-        assert "Ann" in text                                                    # resolved without a note still counts
 
-    def test_resolve_button_carries_the_error_id(self):
-        actions = self.build(resolve_error_id=7)["attachments"][0]["blocks"][-1]["elements"]
-        resolve = [a for a in actions if a.get("action_id") == "resolve"]
-        assert resolve and resolve[0]["value"] == "7"
-        assert "resolve" not in self.texts(self.build())                       # no id, no button (e.g. webhook-only)
+@pytest.mark.parametrize("reply", ["Just some free text about the error.", "Title: x\nFix:\n- y", ""])
+def test_a_reply_that_ignores_the_format_is_not_parsed(reply):
+    assert parse_analysis(reply) is None        # no Cause or no Fix: the alert shows the text as is
 
-    def test_marking_resolved_turns_it_green_and_removes_the_button(self):
-        original = self.build(resolve_error_id=7)["attachments"]
-        done = mark_resolved(original, "<@U1>", "added a <retry>")
-        blocks = done[0]["blocks"]
-        assert done[0]["color"] == "#2EB67D"
-        assert "Resolved" in str(blocks[1]) and "<@U1>" in str(blocks[1]) and "added a &lt;retry&gt;" in str(blocks[1])
-        assert "'resolve'" not in str(blocks) and "Open in dashboard" in str(blocks)   # other buttons stay
-        assert original[0]["color"] != "#2EB67D"                                         # input untouched
 
-    def test_marking_resolved_twice_shows_one_resolved_line(self):
-        once = mark_resolved(self.build(resolve_error_id=7)["attachments"], "<@U1>", "")
-        twice = mark_resolved(once, "<@U2>", "")
-        assert str(twice[0]["blocks"]).count("block_id': 'resolved'") == 1
+def test_an_overlong_or_quoted_title_is_cleaned_or_dropped():
+    assert parse_analysis('Title: "Duplicate email"\nCause: c\nFix:\n- f')["title"] == "Duplicate email"
+    assert parse_analysis("Title: " + "x" * 90 + "\nCause: c\nFix:\n- f")["title"] is None
 
-    def test_recovered_note_is_short_and_has_no_analysis_or_buttons(self):
-        p = build_recovered_payload("LOCK_CONTENTION", "add_employee", "LOCK_NOT_AVAILABLE", attempts=3,
-                                    waited_seconds=5.4, error_msg="Table lock detected <x>", held_back=4)
-        assert p["text"].startswith("🩹 Recovered automatically") and "Lock Contention" in p["text"]
-        text = str(p["attachments"][0]["blocks"])
-        assert "try 3 of 3" in text and "5.4s" in text and "&lt;x&gt;" in text and "4 more" in text
-        assert "actions" not in text and "Analysis" not in text
 
-    def test_recovered_note_counts_against_the_tries_allowed(self):
-        p = build_recovered_payload("CONNECTION_ISSUE", "get_employees", "CONNECTION_FAILURE", attempts=2,
-                                    waited_seconds=0.6, error_msg="connection reset", max_attempts=3)
-        assert "try 2 of 3" in str(p["attachments"][0]["blocks"])
+def test_fallback_title_from_the_rules():
+    assert fallback_title("LOCK_CONTENTION", "add_employee") == "Lock contention in add_employee"
+
+
+# --- The short error ------------------------------------------------------------------------------
+
+def test_short_error_keeps_the_first_line_and_detail():
+    text, cut = short_error('duplicate key value violates unique constraint "k"\nDETAIL:  Key (email)=(a@x.com) already exists.')
+    assert text == 'duplicate key value violates unique constraint "k"\nDETAIL:  Key (email)=(a@x.com) already exists.'
+    assert cut is False
+
+
+def test_short_error_drops_other_lines_and_long_text():
+    text, cut = short_error("first\nHINT: something\nDETAIL: " + "x" * 500, limit=100)
+    assert text.startswith("first\nDETAIL: ") and len(text) <= 101 and text.endswith("…") and cut is True
+    assert short_error("first\nCONTEXT: more")[1] is True                   # a dropped line also counts as cut
+
+
+# --- The alert ------------------------------------------------------------------------------------
+
+def alert(**kw):
+    args = dict(category="LOCK_CONTENTION", severity="MEDIUM", error_msg="lock timeout <x>", source="add_employee",
+                analysis=AI_REPLY, error_id=42, error_code="LOCK_NOT_AVAILABLE",
+                dashboard_link="http://x/?error=42", interactive=True)
+    args.update(kw)
+    return build_slack_payload(**args)
+
+
+def blocks_text(payload):
+    return str(payload["attachments"][0]["blocks"])
+
+
+class TestAlert:
+    def test_title_once_with_a_severity_dot(self):
+        p = alert()
+        assert p["text"] == "🟠 *Employee table locked during insert* · Medium"
+        assert "header" not in blocks_text(p) and "Employee table locked" not in blocks_text(p)
+
+    def test_title_falls_back_to_the_rules(self):
+        assert alert(analysis="free text only")["text"] == "🟠 *Lock contention in add_employee* · Medium"
+        assert alert(analysis=None)["text"] == "🟠 *Lock contention in add_employee* · Medium"       # AI unavailable
+
+    def test_cause_and_fix_come_first(self):
+        first = alert()["attachments"][0]["blocks"][0]["text"]["text"]
+        assert first.startswith("*Cause*") and "*Check*" in first and "• Keep long-running" in first and "```" in first
+
+    def test_unformatted_analysis_is_shown_as_is(self):
+        first = alert(analysis="**Something** odd")["attachments"][0]["blocks"][0]["text"]["text"]
+        assert first == "*Something* odd"
+
+    def test_short_error_is_escaped_and_says_when_cut(self):
+        text = blocks_text(alert(error_msg="bad <thing>\nCONTEXT: long"))
+        assert "bad &lt;thing&gt;" in text and "Full error" in text
+        assert "dashboard" in blocks_text(alert(error_msg="a\nCONTEXT: b", interactive=False)).lower()
+
+    def test_evidence_is_one_plain_line(self):
+        p = alert(seen="Seen 4× since Nov 28", attempts=3)
+        assert "Seen 4× since Nov 28 · Retried 3×, still failing" in blocks_text(p)
+        assert "Retried" not in blocks_text(alert(seen="Seen 1×"))
+
+    def test_fixed_before_and_similar_link_to_threads(self):
+        p = alert(fixed_before=[("Nov 21", "Ann", "killed a <long> query", "https://s/p1")],
+                  similar=[(12, "Table locked while listing", "https://s/p12")])
+        text = blocks_text(p)
+        assert "✅ <https://s/p1|Fixed before> by Ann on Nov 21: “killed a &lt;long&gt; query”" in text
+        assert "Similar: <https://s/p12|#12 Table locked while listing>" in text
+
+    def test_only_state_emoji(self):
+        text = blocks_text(alert(seen="Seen 2×", attempts=3, similar=[(1, "x", "https://s")]))
+        for icon in ("💬", "🔁", "🔎", "🆕", "📊"):
+            assert icon not in text
+
+    def test_buttons_and_footer_for_the_bot(self):
+        blocks = alert()["attachments"][0]["blocks"]
+        buttons = [e for b in blocks if b["type"] == "actions" for e in b["elements"]]
+        assert [(e.get("action_id"), e["text"]["text"]) for e in buttons] == [
+            ("resolve", "Resolve"), ("full_error", "Full error"), ("open_dashboard", "Dashboard")]
+        assert all(e["value"] == "42" for e in buttons[:2])
+        assert blocks[-1]["elements"][0]["text"] == "#42 · Lock contention · Reply in this thread to ask the bot anything"
+
+    def test_webhook_version_has_no_bot_parts(self):
+        p = alert(interactive=False)
+        text = blocks_text(p)
+        assert "resolve" not in text and "full_error" not in text and "Reply in this thread" not in text
+        assert "open_dashboard" in text and "#42 · Lock contention" in text
+
+    def test_severity_colour_bar(self):
+        assert alert()["attachments"][0]["color"] == "#F2711C"
+
+
+class TestResolvedAndRecovered:
+    def test_resolving_turns_the_dot_into_a_tick_and_keeps_the_content(self):
+        p = alert()
+        text, attachments = mark_resolved(":large_orange_circle: *Employee table locked during insert* · Medium",
+                                          p["attachments"], "<@U1>", "killed a <long> query")
+        assert text == "✅ *Employee table locked during insert* · Resolved"
+        blocks = attachments[0]["blocks"]
+        assert attachments[0]["color"] == "#2EB67D"
+        assert blocks[0]["elements"][0]["text"] == "Resolved by <@U1> · “killed a &lt;long&gt; query”"
+        assert "*Cause*" in str(blocks) and "'resolve'" not in str(blocks) and "full_error" in str(blocks)
+        assert p["attachments"][0]["color"] == "#F2711C"                        # input untouched
+
+    def test_resolving_twice_keeps_one_line(self):
+        _, once = mark_resolved("🟠 *t* · Medium", alert()["attachments"], "<@U1>", "")
+        text, twice = mark_resolved("✅ *t* · Resolved", once, "<@U2>", "")
+        assert str(twice).count("Resolved by") == 1 and text == "✅ *t* · Resolved"
+
+    def test_recovered_note_matches_the_style(self):
+        p = build_recovered_payload("LOCK_CONTENTION", "add_employee", "LOCK_NOT_AVAILABLE", attempts=2,
+                                    waited_seconds=2.5, error_msg="lock <x>", held_back=4, error_id=43)
+        assert p["text"] == "🩹 *Lock contention in add_employee* · Recovered"
+        text = blocks_text(p)
+        assert "Succeeded on try 2 of 3, after 2.5s. Nothing for anyone to do." in text
+        assert "lock &lt;x&gt;" in text and "#43 · Lock contention · 4 more recoveries since the last note" in text
+        assert "actions" not in text and p["attachments"][0]["color"] == "#8A8F98"
+
+
+# --- The Full error popup -------------------------------------------------------------------------
+
+def test_full_error_popup_shows_everything():
+    view = full_error_view({"id": 57, "error_message": "null value <x>\nDETAIL: Failing row contains (57, null, p@x.com)",
+                            "source": "add_employee", "created_at": "Nov 28, 2:02 PM", "category": "CONSTRAINT_VIOLATION",
+                            "severity": "MEDIUM", "error_code": "NOT_NULL_VIOLATION", "pgcode": "23502",
+                            "attempts": 1, "auto_fixable": False, "recovered": False, "seen": 1})
+    text = str(view)
+    assert view["type"] == "modal" and view["title"]["text"] == "Error #57" and view["close"]["text"] == "Close"
+    assert "p@x.com" in text and "null value &lt;x&gt;" in text                # the real error, escaped
+    for part in ("add_employee", "Nov 28, 2:02 PM", "Constraint violation · Medium", "NOT_NULL_VIOLATION · PostgreSQL 23502",
+                 "not retried", "first time"):
+        assert part in text
+
+
+def test_full_error_popup_splits_a_very_long_error():
+    view = full_error_view({"id": 1, "error_message": "x" * 7000, "source": "s", "created_at": "t", "category": "UNKNOWN",
+                            "severity": "MEDIUM", "error_code": "E", "pgcode": None, "attempts": 1,
+                            "auto_fixable": False, "recovered": False, "seen": 3})
+    chunks = [b for b in view["blocks"] if b["type"] == "section" and b["text"]["text"].startswith("```")]
+    assert len(chunks) == 3 and all(len(b["text"]["text"]) <= 3000 for b in chunks)
 
 
 def test_an_empty_field_doesnt_make_the_same_error_look_different():
@@ -189,3 +275,38 @@ def test_an_empty_field_doesnt_make_the_same_error_look_different():
 
 def test_the_word_none_in_ordinary_text_is_kept():
     assert normalize_error("None of the rows matched") == "None of the rows matched"
+
+
+# --- Review fixes ---------------------------------------------------------------------------------
+
+def test_bold_labels_are_read_cleanly():
+    a = parse_analysis("**Title:** Dup email\n**Cause:** x\n**Fix:**\n- a\n- b")
+    assert a["title"] == "Dup email" and a["cause"] == "x" and a["fix"] == ["a", "b"]
+
+
+def test_text_after_the_code_block_is_left_out():
+    a = parse_analysis("Cause: c\nFix:\n- f\nCode:\n```sql\nSELECT 1;\n```\nHope this helps")
+    assert a["code"] == "SELECT 1;"
+
+
+def test_a_wrapped_fix_step_stays_one_step():
+    a = parse_analysis("Cause: c\nFix:\n1. Step one\n   continued\n2. Step two\n3. Step three")
+    assert a["fix"] == ["Step one continued", "Step two", "Step three"]
+
+
+def test_a_long_analysis_fits_in_one_slack_block():
+    reply = "Cause: " + "c" * 900 + "\nFix:\n" + "".join(f"- {'f' * 900}\n" for _ in range(3)) + "Code:\n```\n" + "x" * 1500 + "\n```"
+    first = alert(analysis=reply)["attachments"][0]["blocks"][0]["text"]["text"]
+    assert len(first) <= 3000 and first.count("```") % 2 == 0
+
+
+def test_any_severity_word_becomes_resolved():
+    assert mark_resolved("⚠️ *t* · Critical", [], "<@U1>", "")[0] == "✅ *t* · Resolved"
+
+
+def test_long_text_is_not_cut_inside_an_escaped_character():
+    view = full_error_view({"id": 1, "error_message": "x" * 2899 + "<" + "y" * 100, "source": "s", "created_at": "t",
+                            "category": "UNKNOWN", "severity": "MEDIUM", "error_code": "E", "pgcode": None,
+                            "attempts": 1, "auto_fixable": False, "recovered": False, "seen": 1})
+    chunks = [b["text"]["text"] for b in view["blocks"] if b["type"] == "section" and b["text"]["text"].startswith("```")]
+    assert "&lt;" in "".join(chunks) and not any(c.rstrip("`").endswith(("&", "&l", "&lt")) for c in chunks)

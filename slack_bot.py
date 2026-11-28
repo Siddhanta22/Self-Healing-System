@@ -17,7 +17,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 
-from error_utils import clip_for_slack, markdown_to_slack, mark_resolved, slack_escape
+from error_utils import clip_for_slack, full_error_view, markdown_to_slack, mark_resolved, slack_escape
 
 PLACEHOLDER = "🔎 Looking into it…"
 HELP_TEXT = ("Reply under an alert to ask about that error, or mention me with a question, "
@@ -31,12 +31,14 @@ ANSWERED_SUBTYPES = {None, "thread_broadcast", "file_share"}
 
 class SelfHealBot:
     def __init__(self, client, bot_user_id, answer_fn, find_error_fn, executor=None,
-                 max_per_minute=5, history_turns=6, clock=time.monotonic, resolve_fn=None):
+                 max_per_minute=5, history_turns=6, clock=time.monotonic, resolve_fn=None, details_fn=None):
         """answer_fn(question, error_id, history) -> Markdown answer.
         find_error_fn(channel, thread_ts) -> the error_logs id of the alert that started the thread, or None.
-        resolve_fn(error_id, user_id, user_name, note) -> True if it was resolved now, False if it already was."""
+        resolve_fn(error_id, user_id, user_name, note) -> True if it was resolved now, False if it already was.
+        details_fn(error_id) -> the error's details for the Full error popup, or None if it doesn't exist."""
         self.client, self.bot_user_id = client, bot_user_id
-        self.answer_fn, self.find_error_fn, self.resolve_fn = answer_fn, find_error_fn, resolve_fn
+        self.answer_fn, self.find_error_fn = answer_fn, find_error_fn
+        self.resolve_fn, self.details_fn = resolve_fn, details_fn
         self.executor = executor or ThreadPoolExecutor(max_workers=4, thread_name_prefix="slackbot")
         self.max_per_minute, self.history_turns, self.clock = max_per_minute, history_turns, clock
         self._mention = re.compile(rf"<@{re.escape(bot_user_id)}>\s*")
@@ -166,12 +168,30 @@ class SelfHealBot:
         try:
             found = self.client.conversations_history(channel=channel, latest=ts, inclusive=True, limit=1)["messages"]
             if found and found[0].get("attachments"):
-                self.client.chat_update(channel=channel, ts=ts, text=found[0].get("text", ""),
-                                        attachments=mark_resolved(found[0]["attachments"], who, note))
+                text, attachments = mark_resolved(found[0].get("text", ""), found[0]["attachments"], who, note)
+                self.client.chat_update(channel=channel, ts=ts, text=text, attachments=attachments)
         except Exception as e:
             print("Could not mark the alert resolved in Slack:", e)
         text = f"✅ Resolved by {who}" + (f": {slack_escape(note)}" if note else "")
         self.client.chat_postMessage(channel=channel, thread_ts=ts, text=text)
+
+    # -- the Full error button -------------------------------------------------------------
+    def open_full_error(self, trigger_id, error_id):
+        """A popup with the complete, unmasked error. Only the clicker sees it; nothing is posted."""
+        error_id = int(error_id)
+        try:
+            details = self.details_fn(error_id) if self.details_fn else None
+            problem = None if details else f"I can't find error #{error_id}. It may have been cleared from the database."
+        except Exception as e:
+            print("Could not load an error for the Full error popup:", e)
+            details, problem = None, f"I can't load error #{error_id} right now. Try again in a moment."
+        if details:
+            view = full_error_view(details)
+        else:
+            view = {"type": "modal", "title": {"type": "plain_text", "text": "Full error"},
+                    "close": {"type": "plain_text", "text": "Close"},
+                    "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": problem}}]}
+        self.client.views_open(trigger_id=trigger_id, view=view)
 
     # -- guards ---------------------------------------------------------------------------
     def _already_seen(self, event_id):
@@ -197,13 +217,14 @@ class SelfHealBot:
             return True
 
 
-def start(bot_token, app_token, answer_fn, find_error_fn, resolve_fn=None):
+def start(bot_token, app_token, answer_fn, find_error_fn, resolve_fn=None, details_fn=None):
     """Connect to Slack over Socket Mode in the background. Returns the handler."""
     from slack_bolt import App
     from slack_bolt.adapter.socket_mode import SocketModeHandler
 
     app = App(token=bot_token)
-    bot = SelfHealBot(app.client, app.client.auth_test()["user_id"], answer_fn, find_error_fn, resolve_fn=resolve_fn)
+    bot = SelfHealBot(app.client, app.client.auth_test()["user_id"], answer_fn, find_error_fn,
+                      resolve_fn=resolve_fn, details_fn=details_fn)
 
     @app.event("message")
     def on_message(event, body):
@@ -217,6 +238,11 @@ def start(bot_token, app_token, answer_fn, find_error_fn, resolve_fn=None):
     def on_resolve_click(ack, body):
         ack()
         bot.open_resolve(body["trigger_id"], body["actions"][0]["value"], body["channel"]["id"], body["message"]["ts"])
+
+    @app.action("full_error")
+    def on_full_error_click(ack, body):
+        ack()
+        bot.open_full_error(body["trigger_id"], body["actions"][0]["value"])
 
     @app.action("open_dashboard")
     def on_dashboard_click(ack):
