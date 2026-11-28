@@ -35,7 +35,7 @@ Self-Heal doesn't replace the engineer, and it doesn't apply fixes on its own. I
 - **Looks up similar past errors** using vector search, so the explanation can build on what has already been seen.
 - **Explains it and suggests a fix** using an OpenAI chat model (`gpt-4o-mini` by default), with a prompt written for that category of error.
 - **Posts the result to Slack** as the @SelfHeal bot. Repeats of the same error within 10 minutes are counted, not re-alerted.
-- **Answers follow-up questions in Slack.** Reply in an alert's thread and @SelfHeal answers about that error, keeping track of the conversation so far. Mention it anywhere ("@SelfHeal what failed most today?") for a general question. Answers are short unless you ask for more.
+- **Answers follow-up questions in Slack.** Reply in an alert's thread and @SelfHeal answers about that error, keeping track of the conversation so far. Mention it anywhere ("@SelfHeal what failed most today?") for a general question. Once it has answered in a thread, follow-ups there need no @mention. Answers are short unless you ask for more.
 - **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, filters by severity and category, repeat counts, a detail view for each error (full message, how often it has happened, similar past errors), and toast messages for new errors. Each error links to its Slack thread ("Open in Slack"), so the overview and the conversation are one click apart.
 
 The app that triggers the errors is a small employee directory (add and view employees). It exists so the whole pipeline can be run and demoed end to end against a real PostgreSQL database.
@@ -59,6 +59,7 @@ Adding another source, such as application exceptions or a terminal or log strea
 ```
 Self-Heal  APP
 🟠 Lock Contention · MEDIUM
+💬 Reply in this thread to ask questions about this error
 Source: add_employee          Error code: LOCK_NOT_AVAILABLE
 Auto-fixable: No              Severity: Medium
 What happened:
@@ -67,7 +68,6 @@ What happened:
 Analysis:
   • <likely cause> • <how to find the blocking session> • <fix>
 [📊 Open in dashboard]
-💬 Reply in this thread to ask @SelfHeal about this error
 
    └ Engineer:  how do I find which session is holding the lock?
    └ Self-Heal: Run SELECT pid, query FROM pg_stat_activity WHERE ... 
@@ -93,7 +93,7 @@ graph LR
 4. **Find similar past errors.** The error text, with email addresses and quoted values masked, is turned into a 1536-number vector by OpenAI's `text-embedding-3-small` and compared against every stored error in FAISS. This lookup happens *before* the new error is stored, so an error is never matched against itself. Matches are kept only if their squared L2 distance is 0.5 or less. In testing, the same error with different values scored 0.0, closely related errors 0.3 to 0.4, different errors on the same table 0.6 and up, and unrelated text 1.9 and up. If nothing passes, the LLM answers from its own knowledge.
 5. **Explain.** The error and any matching past errors go to the chat model through a LangChain pipeline, with a prompt that asks for a short Slack-sized answer.
 6. **Alert.** The answer is converted from Markdown to Slack formatting and posted by the @SelfHeal bot. Where it was posted is saved on the error's row. If the bot can't post (no token, or a Slack API failure), the incoming webhook posts the alert instead, so it isn't lost; replies to that one aren't answered. Steps 4 to 6 run in a background thread, so the request that hit the error gets its response immediately. The error is then added to FAISS (once per distinct error), so the next similar error has more to draw on.
-7. **Answer follow-ups.** The bot keeps a connection open to Slack (Socket Mode, so no public URL is needed). A reply in an alert's thread is matched to its error through the saved message ID. The bot posts "Looking into it…", builds a prompt from the error, the thread so far, the database schema and recent errors, and replaces the placeholder with the answer. It ignores its own messages, edits and other threads, answers an event Slack resends only once, and lets each person ask 5 questions a minute.
+7. **Answer follow-ups.** The bot keeps a connection open to Slack (Socket Mode, so no public URL is needed). A reply in an alert's thread is matched to its error through the saved message ID. In any other thread the bot answers only if it was mentioned or has already answered there, so a conversation continues without repeating the mention. The bot posts "Looking into it…", builds a prompt from the error, the thread so far, the database schema and recent errors, and replaces the placeholder with the answer. It ignores its own messages, edits and other threads, answers an event Slack resends only once, and lets each person ask 5 questions a minute.
 
 OpenAI only sees masked text: error messages, questions and thread history have emails and quoted values replaced, and no employee rows are sent. The Slack alert itself shows the original error, so the engineer can see which value conflicted.
 

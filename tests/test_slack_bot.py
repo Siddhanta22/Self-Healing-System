@@ -206,3 +206,30 @@ def test_history_leaves_out_notices_and_other_bots():
     bot.handle_event(reply("ok, and now?", ts="102.000"), "Ev1")
     assert bot.calls[0]["history"] == [{"role": "user", "content": "why?"},
                                        {"role": "assistant", "content": "Because of a lock."}]
+
+
+def test_once_the_bot_answered_in_a_thread_follow_ups_need_no_mention():
+    bot = make_bot()
+    bot.handle_event(mention("how to resolve this?", ts="200.000"), "Ev1")         # starts a thread under 200.000
+    bot.handle_event({**reply("why did this happen?", ts="201.000"), "thread_ts": "200.000"}, "Ev2")
+    assert [c["question"] for c in bot.calls] == ["how to resolve this?", "why did this happen?"]
+    assert bot.calls[1]["error_id"] is None and bot.client.posts[-1]["thread_ts"] == "200.000"
+
+
+def test_a_thread_the_bot_answered_in_before_a_restart_is_still_followed():
+    client = FakeClient(replies=[
+        {"ts": "200.000", "user": "UANN", "text": f"<@{BOT}> how to resolve this?"},
+        {"ts": "200.500", "bot_id": "B1", "user": BOT, "text": "Check for existing emails first."},
+    ])
+    bot = make_bot(client)                                     # a fresh bot: nothing remembered in memory
+    bot.handle_event({**reply("why did this happen?", ts="201.000"), "thread_ts": "200.000"}, "Ev1")
+    assert len(bot.calls) == 1
+    assert bot.calls[0]["history"][0] == {"role": "user", "content": "how to resolve this?"}   # the thread's start is kept
+
+
+def test_a_thread_the_bot_never_joined_stays_quiet():
+    client = FakeClient(replies=[{"ts": "300.000", "user": "UANN", "text": "lunch?"},
+                                 {"ts": "300.500", "user": "UBOB", "text": "sure"}])
+    bot = make_bot(client)
+    bot.handle_event({**reply("pizza", ts="301.000"), "thread_ts": "300.000"}, "Ev1")
+    assert bot.calls == [] and bot.client.posts == []

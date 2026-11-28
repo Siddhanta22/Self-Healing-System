@@ -116,7 +116,8 @@ class TestSlackPayload:
         actions = self.build()["attachments"][0]["blocks"][-1]["elements"]
         assert [a["url"] for a in actions] == ["http://x/?error=7"]
 
-    def test_reply_hint_is_a_removable_last_block(self):
+    def test_reply_hint_sits_under_the_title_where_slack_never_hides_it(self):
+        """Slack collapses long alerts behind "Show more"; a hint at the bottom went unseen."""
         assert "reply_hint" not in str(self.build())
-        last = self.build(reply_hint=True)["attachments"][0]["blocks"][-1]
-        assert last["block_id"] == "reply_hint" and "@SelfHeal" in last["elements"][0]["text"]
+        hint = self.build(reply_hint=True)["attachments"][0]["blocks"][1]
+        assert hint["block_id"] == "reply_hint" and "Reply in this thread" in hint["elements"][0]["text"]

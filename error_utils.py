@@ -116,7 +116,7 @@ def clip_for_slack(text: str, limit: int = 1200) -> str:
     cut = text[:limit].rsplit("\n", 1)[0].rstrip()
     if cut.count("```") % 2:
         cut += "\n```"
-    return cut + "\n_…cut short; reply in the thread to ask @SelfHeal for the rest._"
+    return cut + "\n_…cut short; reply in the thread to ask for the rest._"
 
 
 def fingerprint(text: str) -> str:
@@ -145,6 +145,8 @@ def build_slack_payload(category, severity, auto_fixable, error_code, source, er
 
     blocks = [
         {"type": "header", "text": {"type": "plain_text", "text": f"{emoji} {title} · {severity}", "emoji": True}},
+        *([{"type": "context", "block_id": "reply_hint", "elements": [
+            {"type": "mrkdwn", "text": "💬 *Reply in this thread* to ask questions about this error"}]}] if reply_hint else []),
         {"type": "section", "fields": [
             {"type": "mrkdwn", "text": f"*Source*\n`{source}`"},
             {"type": "mrkdwn", "text": f"*Error code*\n`{error_code}`"},
@@ -162,9 +164,6 @@ def build_slack_payload(category, severity, auto_fixable, error_code, source, er
         blocks.append({"type": "actions", "elements": [
             {"type": "button", "text": {"type": "plain_text", "text": "📊 Open in dashboard", "emoji": True},
              "url": dashboard_link}]})
-    if reply_hint:
-        blocks.append({"type": "context", "block_id": "reply_hint", "elements": [
-            {"type": "mrkdwn", "text": "💬 Reply in this thread to ask @SelfHeal about this error"}]})
 
     return {
         "text": f"{emoji} {severity}: {title}: {summary}",

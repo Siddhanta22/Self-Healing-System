@@ -1,8 +1,9 @@
 """@SelfHeal, the two-way Slack bot.
 
-It answers two kinds of message, and stays quiet for everything else:
+It answers three kinds of message, and stays quiet for everything else:
   * a reply in the thread of an alert it posted: a question about that error
-  * an @SelfHeal mention: a general question (or about the alert, when inside its thread)
+  * an @mention of the bot: a general question (or about the alert, when inside its thread)
+  * a follow-up in a thread it has already answered in, so a conversation needs no repeated @mention
 
 Slack runs none of this code. With Socket Mode the app opens a connection to Slack,
 Slack sends events down it, and the replies go back through the Web API, so no
@@ -19,7 +20,7 @@ from error_utils import clip_for_slack, markdown_to_slack
 
 PLACEHOLDER = "🔎 Looking into it…"
 HELP_TEXT = ("Reply under an alert to ask about that error, or mention me with a question, "
-             "such as _@SelfHeal which error happened most today?_")
+             "such as _which error happened most today?_")
 RATE_LIMITED = "You're asking faster than I can keep up. Try again in a minute."
 EXPLAIN_THIS = "Explain this error: what caused it and how do I fix it?"
 NOTICES = {PLACEHOLDER, HELP_TEXT, RATE_LIMITED}
@@ -40,6 +41,7 @@ class SelfHealBot:
         self._lock = threading.Lock()
         self._seen_events = OrderedDict()          # event ids already handled (Slack resends slow ones)
         self._asked = defaultdict(deque)            # user -> times of their recent questions
+        self._joined = set()                        # (channel, thread_ts) of threads the bot has posted in
 
     # -- entry point: one Slack event (message or app_mention) ---------------------------
     def handle_event(self, event, event_id=None):
@@ -58,12 +60,14 @@ class SelfHealBot:
             if not thread_ts or thread_ts == ts:
                 return                              # top-level chatter
             error_id = self.find_error_fn(channel, thread_ts)
-            if error_id is None:
-                return                              # a thread that isn't one of our alerts
+            if error_id is None and not self._in_thread(channel, thread_ts):
+                return                              # neither an alert thread nor a conversation we're in
         else:                                       # app_mention
             error_id = self.find_error_fn(channel, thread_ts) if thread_ts else None
 
         reply_in = thread_ts or ts
+        with self._lock:
+            self._joined.add((channel, reply_in))   # anything posted below is ours to follow up on
         question = self._mention.sub("", text).strip()
         if not question:
             if error_id is None:
@@ -110,6 +114,23 @@ class SelfHealBot:
                 continue
             turns.append({"role": "assistant" if mine else "user", "content": content[:1500]})
         return turns[-self.history_turns:]
+
+    def _in_thread(self, channel, thread_ts):
+        """Has the bot posted in this thread? Remembered in memory, and checked against the thread
+        itself after a restart. Reading a thread is a free Slack call, not an OpenAI one."""
+        with self._lock:
+            if (channel, thread_ts) in self._joined:
+                return True
+        try:
+            messages = self.client.conversations_replies(channel=channel, ts=thread_ts, limit=50)["messages"]
+        except Exception as e:
+            print("Slack bot could not read the thread:", e)
+            return False
+        if not any(m.get("user") == self.bot_user_id for m in messages):
+            return False
+        with self._lock:
+            self._joined.add((channel, thread_ts))
+        return True
 
     # -- guards ---------------------------------------------------------------------------
     def _already_seen(self, event_id):
