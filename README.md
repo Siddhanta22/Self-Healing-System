@@ -4,7 +4,7 @@
 
 Self-Heal is an automated debugging system for backend services. The moment an error is caught, it classifies the error, checks it against everything the system has seen before, works out what it means, and posts the cause, a severity label and a suggested fix to Slack. By the time an engineer opens the alert, the first stage of debugging is already done. Follow-up questions go in the alert's thread, where the **@SelfHeal** bot answers with the error, its history and similar past errors in hand.
 
-Temporary failures, such as a lock timeout or a dropped connection, are retried automatically and usually never reach a person. When an engineer fixes something else, one click on **✅ Resolved** records what fixed it, and the next time that error (or a similar one) appears, the alert and the bot start from that fix.
+Temporary failures, such as a lock timeout or a dropped connection, are retried automatically and usually never reach a person. When an engineer fixes something else, one click on **Resolve** records what fixed it, and the next time that error (or a similar one) appears, the alert and the bot start from that fix.
 
 This version is built and demonstrated on PostgreSQL errors. The pipeline itself (catch, classify, retrieve similar past errors, explain, alert) is not tied to a database, and the same approach can be pointed at other parts of a backend. See [Scope](#scope).
 
@@ -40,7 +40,8 @@ Self-Heal doesn't replace the engineer. Apart from retrying temporary failures, 
 - **Looks up similar past errors** using vector search, so the explanation can build on what has already been seen.
 - **Explains it and suggests a fix** using an OpenAI chat model (`gpt-4o-mini` by default), with a prompt written for that category of error.
 - **Posts the result to Slack** as the @SelfHeal bot. Repeats of the same error within 10 minutes are counted, not re-alerted.
-- **Remembers how errors were fixed.** Each alert has a ✅ **Resolved** button. It asks "What fixed it?" (optional), marks the alert's error and the repeats grouped under it as resolved, turns the alert green and says so in its thread. When the same error happens again, the new alert shows "✅ Fixed before (Nov 28, Ann): …", and the LLM is given that fix, and fixes for similar errors, as context for its analysis and its answers.
+- **Remembers how errors were fixed.** Each alert has a **Resolve** button. It asks "What fixed it?" (optional), marks the alert's error and the repeats grouped under it as resolved, turns the alert green and says so in its thread. When the same error happens again, the new alert shows "✅ Fixed before (Nov 28, Ann): …", and the LLM is given that fix, and fixes for similar errors, as context for its analysis and its answers.
+- **Explains in depth on request.** The alert stays short; its **Details** button opens a fuller explanation, the error's history and the complete error (see [What an alert looks like](#what-an-alert-looks-like)).
 - **Answers follow-up questions in Slack.** Reply in an alert's thread and @SelfHeal answers about that error, keeping track of the conversation so far. Mention it anywhere ("@SelfHeal what failed most today?") for a general question. Once it has answered in a thread, follow-ups there need no @mention. Answers are short unless you ask for more.
 - **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, each error's status (🔴 Open, ✅ Resolved, 🩹 Recovered), filters by severity and category plus "Open only", repeat counts, a detail view for each error (full message, how often it has happened, retries, who resolved it and how, similar past errors), and toast messages for new errors. Each error links to its Slack thread ("Open in Slack"), so the overview and the conversation are one click apart.
 
@@ -116,7 +117,8 @@ graph LR
 5. **Explain.** The error, any matching past errors and past fixes go to the chat model through a LangChain pipeline. The prompt sets an expert persona and focus for the category and asks for the fixed alert format (title, cause, optional check, fix steps, optional code).
 6. **Alert.** The answer is converted from Markdown to Slack formatting and posted by the @SelfHeal bot. Where it was posted is saved on the error's row. If the bot can't post (no token, or a Slack API failure), the incoming webhook posts the alert instead, so it isn't lost; replies to that one aren't answered. Steps 4 to 6 run in a background thread, so the request that hit the error gets its response immediately. The error is then added to FAISS (once per distinct error), so the next similar error has more to draw on.
 7. **Answer follow-ups.** The bot keeps a connection open to Slack (Socket Mode, so no public URL is needed). A reply in an alert's thread is matched to its error through the saved message ID. In any other thread the bot answers only if it was mentioned or has already answered there, so a conversation continues without repeating the mention. The bot posts "Looking into it…", builds a prompt from the error, the thread so far, the database schema, recent errors and past fixes, and replaces the placeholder with the answer. It ignores its own messages, edits and other threads, answers an event Slack resends only once, and lets each person ask 5 questions a minute.
-8. **Resolve.** The Resolved button opens a popup; on submit the resolution (who, when, the note) is saved in a `resolutions` table and linked to the alert's error and the repeats grouped under it. Older occurrences, which had their own alerts, are not touched. The alert is updated in place and the thread is told. Past resolutions are looked up by the error's fingerprint (same error) and through the similar errors found in step 4, and their notes, masked, go into the LLM's context.
+8. **Resolve.** The Resolve button opens a popup; on submit the resolution (who, when, the note) is saved in a `resolutions` table and linked to the alert's error and the repeats grouped under it. Older occurrences, which had their own alerts, are not touched. The alert is updated in place and the thread is told. Past resolutions are looked up by the error's fingerprint (same error) and through the similar errors found in step 4, and their notes, masked, go into the LLM's context.
+9. **Details.** The Details button opens a popup at once with the alert's full analysis and the error's history, then asks the LLM for a longer explanation in the background and fills it in. The explanation builds on the alert's analysis and any past fixes, is saved on the error's row, and is reused on later clicks. Resolving an error clears its saved explanations, so the next one includes the new fix. Two clicks at the same time make one LLM call.
 
 OpenAI only sees masked text: error messages, questions, thread history and resolution notes have emails and quoted values replaced, and no employee rows are sent. The Slack alert itself shows the original error, so the engineer can see which value conflicted.
 
@@ -180,7 +182,7 @@ CREATE TABLE error_logs (
 );
 ```
 
-On startup the app adds the rest itself: the fingerprint, Slack link, retry and alert-grouping columns on `error_logs`, and the `resolutions` table. Running it against an existing database is safe.
+On startup the app adds the rest itself: the fingerprint, Slack link, retry, alert-grouping, title, analysis and explanation columns on `error_logs`, and the `resolutions` table. Running it against an existing database is safe.
 
 ### 2. Configure environment variables
 
@@ -207,7 +209,7 @@ At [api.slack.com/apps](https://api.slack.com/apps), create an app (or open your
 
 1. **Socket Mode:** turn it on and generate an app-level token with the `connections:write` scope. That's `SLACK_APP_TOKEN`.
 2. **OAuth & Permissions → Bot Token Scopes:** add `chat:write`, `app_mentions:read` and `channels:history` (`groups:history` too for a private channel).
-3. **Interactivity & Shortcuts:** turn on (no Request URL is needed with Socket Mode). The Resolved button and its popup don't work without it.
+3. **Interactivity & Shortcuts:** turn on (no Request URL is needed with Socket Mode). The Resolve and Details buttons and their popups don't work without it.
 4. **Event Subscriptions:** turn on, and under *Subscribe to bot events* add `app_mention` and `message.channels` (for a private channel, also `message.groups`).
 5. **App Home / Basic Information:** name it Self-Heal, with username `selfheal`.
 6. **Install App:** install (or reinstall) to the workspace and copy the Bot User OAuth Token. That's `SLACK_BOT_TOKEN`.
@@ -242,15 +244,15 @@ createdb self_healing_test             # a throwaway database: its tables are em
 TEST_DATABASE_URL=postgresql://localhost/self_healing_test python3 -m pytest
 ```
 
-The integration tests cover the employee endpoints, duplicate and lock errors, 40 simultaneous requests (a regression test for lost writes), index lookup, posting alerts by bot or webhook, linking alerts to their errors, what the bot sends to OpenAI, automatic retries (a lock that clears mid-retry, one that never does, dropped connections), resolving an alert and its grouped repeats, and past fixes reaching new alerts and answers masked. The unit tests cover the bot's message handling (which messages it answers or ignores, thread history, repeated events, rate limits) and the Resolved button and popup with a fake Slack client. OpenAI and Slack are never called.
+The integration tests cover the employee endpoints, duplicate and lock errors, 40 simultaneous requests (a regression test for lost writes), index lookup, posting alerts by bot or webhook, linking alerts to their errors, what the bot sends to OpenAI, automatic retries (a lock that clears mid-retry, one that never does, dropped connections), resolving an alert and its grouped repeats, past fixes reaching new alerts and answers masked, and the Details explanation (written once from masked text, saved, and refreshed after a resolve). The unit tests cover the alert and popup layouts, the bot's message handling (which messages it answers or ignores, thread history, repeated events, rate limits), and the Resolve and Details buttons and popups with a fake Slack client. OpenAI and Slack are never called.
 
 ## Project layout
 
 | Path | Purpose |
 |---|---|
 | `db_app.py` | The application: routes, connection pool, RAG pipeline, background alerts, the answers @SelfHeal gives |
-| `slack_bot.py` | @SelfHeal: which Slack messages it answers, thread history, rate limits, and the Socket Mode connection |
-| `error_utils.py` | Error classification, masking of personal data, Slack formatting (no I/O) |
+| `slack_bot.py` | @SelfHeal: which Slack messages it answers, thread history, rate limits, the Resolve and Details buttons, and the Socket Mode connection |
+| `error_utils.py` | Error classification, masking of personal data, the alert and popup layouts (no I/O) |
 | `tests/` | Unit tests, plus integration tests that run when `TEST_DATABASE_URL` is set (see [Tests](#tests)) |
 | `templates/` | Dashboard (`index.html`) |
 | `static/styles.css` | Styling |
