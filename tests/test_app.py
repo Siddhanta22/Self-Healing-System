@@ -42,6 +42,7 @@ def client(monkeypatch):
     monkeypatch.setattr(db_app, "_post_recovered", lambda *a: recoveries.append(a))
     monkeypatch.setattr(db_app, "_alert_executor", SyncExecutor())   # run alerts inline so tests are deterministic
     db_app._alert_state.clear()
+    db_app._similar_cache.clear()
     with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
         cur.execute("TRUNCATE employee, error_logs, resolutions RESTART IDENTITY")
     c = db_app.app.test_client()
@@ -726,3 +727,41 @@ def test_a_similar_link_shows_the_number_of_the_alert_it_opens(client):
                         "VALUES ('X', %s, 's', %s, %s)", (other, db_app.fingerprint(other), permalink))
     [(sid, _, url)] = db_app.similar_errors("something else", [db_app.normalize_error(other)])
     assert (sid, url) == (1, "https://s/p1")
+
+
+# --- Code scanning fixes ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:5001", "attacker.localhost.example"])
+def test_requests_for_another_host_name_are_refused(client, host):
+    """A website can point its own domain at 127.0.0.1 (DNS rebinding); its requests carry its name."""
+    r = client.get("/api/employees", headers={"Host": host})
+    assert r.status_code == 400 and "host" in r.get_json()["error"].lower()
+
+
+@pytest.mark.parametrize("host", ["localhost", "localhost:5001", "127.0.0.1:5001", "[::1]:5001"])
+def test_local_host_names_still_work(client, host):
+    assert client.get("/api/employees", headers={"Host": host}).status_code == 200
+
+
+def test_an_extra_host_can_be_allowed(client, monkeypatch):
+    monkeypatch.setattr(db_app, "ALLOWED_HOSTS", {"localhost", "selfheal.internal"})
+    assert client.get("/api/employees", headers={"Host": "selfheal.internal:5001"}).status_code == 200
+
+
+def test_api_failures_dont_return_database_details(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    def broken():
+        raise psycopg2.OperationalError('connection to server at "db.internal" (10.0.0.5), port 5432 failed: password=hunter2')
+    monkeypatch.setattr(db_app, "get_conn", broken)
+    for path in ("/api/errors", "/api/errors/1"):
+        r = client.get(path)
+        assert r.status_code == 500 and "db.internal" not in r.get_data(as_text=True)
+        assert "hunter2" not in r.get_data(as_text=True)
+
+
+def test_opening_an_error_twice_searches_for_similar_errors_once(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    searches = []
+    monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: searches.append(q) or [])
+    client.get("/api/errors/1"); client.get("/api/errors/1")
+    assert len(searches) == 1                                            # one paid embedding call, not one per click

@@ -52,6 +52,22 @@ if os.getenv("CORS_ORIGINS"):
 
 API_PATH_PREFIXES = ("/api/", "/employees", "/add-employee")
 
+# Host names this app answers to. Without the check, a website you visit could point its own
+# domain at 127.0.0.1 (DNS rebinding) and read the API as if it were this app's own page.
+ALLOWED_HOSTS = {h.strip().lower() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,::1").split(",") if h.strip()}
+
+def _host_name(host: str) -> str:
+    """"localhost:5001" -> "localhost", "[::1]:5001" -> "::1"."""
+    host = host.lower()
+    if host.startswith("["):
+        return host[1:host.find("]")]
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+@app.before_request
+def refuse_unknown_hosts():
+    if _host_name(request.host) not in ALLOWED_HOSTS:
+        abort(400, description="Unknown host name. Add it to ALLOWED_HOSTS to allow it.")
+
 @app.errorhandler(HTTPException)
 def json_errors_for_api(e):
     """Return JSON, not an HTML page, for API paths (bad body, wrong content type, 404...)."""
@@ -396,6 +412,25 @@ def retrieve_docs(query: str, k: int = 4) -> list:
 def retrieve_context(query: str, k: int = 4) -> str:
     """The same, as one string for the prompt ("" if none are close enough)."""
     return "\n\n".join(retrieve_docs(query, k))
+
+# The dashboard's detail view looks up similar errors on every click, and each lookup is a paid
+# embedding call. Results are reused for a while; new errors in the index show up after that.
+SIMILAR_CACHE_SECONDS = 600
+_similar_cache = {}                 # normalized error text -> (when, similar texts)
+_similar_cache_lock = threading.Lock()
+
+def similar_texts_cached(safe_msg: str) -> list:
+    now = time.monotonic()
+    with _similar_cache_lock:
+        hit = _similar_cache.get(safe_msg)
+        if hit and now - hit[0] < SIMILAR_CACHE_SECONDS:
+            return hit[1]
+    texts = retrieve_docs(safe_msg)
+    with _similar_cache_lock:
+        if len(_similar_cache) >= 256:
+            _similar_cache.clear()
+        _similar_cache[safe_msg] = (now, texts)
+    return texts
 
 def error_link(error_id, permalink=None) -> str:
     """Where a link to an error should go: its Slack thread when it has one, else the dashboard."""
@@ -948,7 +983,8 @@ def api_get_errors():
             cur.execute("SELECT fingerprint, count(*) AS n FROM error_logs WHERE fingerprint = ANY(%s) GROUP BY fingerprint;", (fps,))
             occurrences = {r['fingerprint']: r['n'] for r in cur.fetchall()}
     except Exception as e:
-        return jsonify({"error": f"Failed to fetch errors: {e}"}), 500
+        print("Could not load errors for the dashboard:", e)       # details stay in the server log
+        return jsonify({"error": "Could not load errors right now."}), 500
 
     errors = []
     high_count = open_count = recovered_count = 0
@@ -1007,13 +1043,14 @@ def api_get_error(error_id):
                 r = cur.fetchone()
                 resolution = {"by": r['resolved_by_name'], "note": r['note'], "at": r['resolved_at'].isoformat()}
     except Exception as e:
-        return jsonify({"error": f"Failed to fetch error: {e}"}), 500
+        print(f"Could not load error #{error_id} for the dashboard:", e)
+        return jsonify({"error": "Could not load this error right now."}), 500
 
     category, severity, auto_fixable = categorize_error(row['error_message'], row['error_code'], row['pgcode'])
     similar = []
     try:    # needs an embedding call; the detail view is still useful without it
         safe = normalize_error(row['error_message'])
-        texts = [t for t in retrieve_docs(safe) if t != safe]
+        texts = [t for t in similar_texts_cached(safe) if t != safe]
         if texts:
             by_fp = {fingerprint(t): t for t in texts}
             with get_conn().cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
