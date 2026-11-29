@@ -258,6 +258,17 @@ def link_alert(error_id: int, channel: str, ts: str):
         cur.execute("UPDATE error_logs SET slack_channel = %s, slack_ts = %s WHERE id = %s", (channel, ts, error_id))
         conn.commit()
 
+_alert_channels = set()             # channels known to have alerts; a channel never stops being one
+
+def is_alert_channel(channel: str) -> bool:
+    """Has the bot posted an alert in this channel? The bot answers only there."""
+    if channel in _alert_channels:
+        return True
+    if db_fetch("SELECT 1 FROM error_logs WHERE slack_channel = %s LIMIT 1;", (channel,)):
+        _alert_channels.add(channel)
+        return True
+    return False
+
 def resolve_alert(error_id: int, user_id: str, user_name: str, note: str) -> bool:
     """Resolve the alert for `error_id`: that error plus the repeats grouped under its alert,
     nothing older. Returns False if it was already resolved (or doesn't exist)."""
@@ -1082,13 +1093,20 @@ def start_slack_bot():
     try:
         import slack_bot
         slack_bot.start(SLACK_BOT_TOKEN, SLACK_APP_TOKEN, answer_bot_question, find_alert_error, resolve_alert,
-                        error_details, explain_error)
+                        error_details, explain_error, is_alert_channel)
     except Exception as e:
         print("⚠️  Could not connect @SelfHeal to Slack:", e)
 
+def server_settings(env) -> dict:
+    """Debug mode only when FLASK_DEBUG=1: its in-browser debugger runs any code for whoever can
+    reach the app. Debug mode also runs this file twice, a file watcher and the server it
+    restarts on changes (which has WERKZEUG_RUN_MAIN set); only the server connects the bot,
+    or it would answer twice."""
+    debug = env.get("FLASK_DEBUG") == "1"
+    return {"debug": debug, "start_bot": not debug or env.get("WERKZEUG_RUN_MAIN") == "true"}
+
 if __name__ == '__main__':
-    # Debug mode runs this file twice: a file watcher, and the server it restarts on changes,
-    # which has WERKZEUG_RUN_MAIN set. Only the server connects the bot, or it would answer twice.
-    if os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+    settings = server_settings(os.environ)
+    if settings["start_bot"]:
         start_slack_bot()
-    app.run(debug=True, port=PORT)
+    app.run(debug=settings["debug"], port=PORT)

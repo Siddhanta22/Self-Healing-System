@@ -374,3 +374,34 @@ def test_details_when_the_database_is_down_says_so():
     bot = SelfHealBot(FakeClient(), BOT, lambda q, e, h: "", lambda ch, ts: None, executor=SyncExecutor(), details_fn=down)
     bot.open_details("trig-9", "5")
     assert "can't load error #5" in str(bot.client.views[0]["view"])
+
+
+# --- Only in alert channels (code scanning) ------------------------------------------------------
+
+def test_a_mention_outside_the_alert_channels_gets_a_notice_not_an_answer():
+    """Answers draw on the schema and recent errors; people outside the alert channel shouldn't get them."""
+    bot = make_bot(is_alert_channel=lambda ch: ch == CHANNEL)
+    bot.handle_event({**mention("what broke today?"), "channel": "COTHER"}, "Ev1")
+    assert bot.calls == []
+    assert len(bot.client.posts) == 1 and "only answer in the alerts channel" in bot.client.posts[0]["text"]
+    assert bot.client.posts[0]["channel"] == "COTHER"
+
+
+def test_a_thread_reply_outside_the_alert_channels_is_ignored():
+    bot = make_bot(is_alert_channel=lambda ch: False)
+    bot.handle_event(reply("why did this happen?"), "Ev1")
+    assert bot.calls == [] and bot.client.posts == []
+
+
+def test_mentions_in_the_alert_channel_are_still_answered():
+    bot = make_bot(is_alert_channel=lambda ch: ch == CHANNEL)
+    bot.handle_event(mention("what broke today?"), "Ev1")
+    assert bot.calls[0]["question"] == "what broke today?"
+
+
+def test_if_the_alert_channels_cant_be_checked_nothing_is_answered():
+    def down(channel):
+        raise RuntimeError("database pool busy")
+    bot = make_bot(is_alert_channel=down)
+    bot.handle_event(mention("what broke today?"), "Ev1")
+    assert bot.calls == []

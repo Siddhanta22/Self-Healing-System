@@ -24,6 +24,7 @@ HELP_TEXT = ("Reply under an alert to ask about that error, or mention me with a
              "such as _which error happened most today?_")
 RATE_LIMITED = "You're asking faster than I can keep up. Try again in a minute."
 EXPLAIN_THIS = "Explain this error: what caused it and how do I fix it?"
+ALERT_CHANNEL_ONLY = "I only answer in the alerts channel. Ask me there, or reply under an alert."
 NOTICES = {PLACEHOLDER, HELP_TEXT, RATE_LIMITED}
 # Replies that are still questions: also sent to the channel, or with a file (a screenshot, a log)
 ANSWERED_SUBTYPES = {None, "thread_broadcast", "file_share"}
@@ -32,15 +33,18 @@ ANSWERED_SUBTYPES = {None, "thread_broadcast", "file_share"}
 class SelfHealBot:
     def __init__(self, client, bot_user_id, answer_fn, find_error_fn, executor=None,
                  max_per_minute=5, history_turns=6, clock=time.monotonic, resolve_fn=None, details_fn=None,
-                 explain_fn=None):
+                 explain_fn=None, is_alert_channel=None):
         """answer_fn(question, error_id, history) -> Markdown answer.
         find_error_fn(channel, thread_ts) -> the error_logs id of the alert that started the thread, or None.
         resolve_fn(error_id, user_id, user_name, note) -> True if it was resolved now, False if it already was.
         details_fn(error_id) -> the error's details for the Details popup, or None if it doesn't exist.
-        explain_fn(error_id) -> the AI's detailed explanation as Markdown (slow: it may call OpenAI)."""
+        explain_fn(error_id) -> the AI's detailed explanation as Markdown (slow: it may call OpenAI).
+        is_alert_channel(channel) -> True if alerts are posted there. Answers draw on the schema and
+        recent errors, so the bot answers only in those channels (None: everywhere, for tests)."""
         self.client, self.bot_user_id = client, bot_user_id
         self.answer_fn, self.find_error_fn = answer_fn, find_error_fn
         self.resolve_fn, self.details_fn, self.explain_fn = resolve_fn, details_fn, explain_fn
+        self.is_alert_channel = is_alert_channel
         self.executor = executor or ThreadPoolExecutor(max_workers=4, thread_name_prefix="slackbot")
         # Details explanations take a while; their own pool keeps thread answers from queueing behind them
         self.details_executor = executor or ThreadPoolExecutor(max_workers=2, thread_name_prefix="slackbot-details")
@@ -67,6 +71,13 @@ class SelfHealBot:
                 return                              # the app_mention copy of this message answers it
             if not thread_ts or thread_ts == ts:
                 return                              # top-level chatter
+        allowed = self._alert_channel(channel)
+        if not allowed:
+            if allowed is False and event.get("type") == "app_mention":
+                self.client.chat_postMessage(channel=channel, thread_ts=thread_ts or ts, text=ALERT_CHANNEL_ONLY)
+            return                                  # outside the alert channels: no data goes there
+
+        if event.get("type") == "message":
             error_id = self.find_error_fn(channel, thread_ts)
             if error_id is None and not self._in_thread(channel, thread_ts):
                 return                              # neither an alert thread nor a conversation we're in
@@ -122,6 +133,16 @@ class SelfHealBot:
                 continue
             turns.append({"role": "assistant" if mine else "user", "content": content[:1500]})
         return turns[-self.history_turns:]
+
+    def _alert_channel(self, channel):
+        """True or False; None when it can't be checked, which answers nothing (and says nothing)."""
+        if self.is_alert_channel is None:
+            return True
+        try:
+            return bool(self.is_alert_channel(channel))
+        except Exception as e:
+            print("Slack bot could not check the channel:", e)
+            return None
 
     def _in_thread(self, channel, thread_ts):
         """Has the bot posted in this thread? Remembered in memory, and checked against the thread
@@ -240,14 +261,16 @@ class SelfHealBot:
             return True
 
 
-def start(bot_token, app_token, answer_fn, find_error_fn, resolve_fn=None, details_fn=None, explain_fn=None):
+def start(bot_token, app_token, answer_fn, find_error_fn, resolve_fn=None, details_fn=None, explain_fn=None,
+          is_alert_channel=None):
     """Connect to Slack over Socket Mode in the background. Returns the handler."""
     from slack_bolt import App
     from slack_bolt.adapter.socket_mode import SocketModeHandler
 
     app = App(token=bot_token)
     bot = SelfHealBot(app.client, app.client.auth_test()["user_id"], answer_fn, find_error_fn,
-                      resolve_fn=resolve_fn, details_fn=details_fn, explain_fn=explain_fn)
+                      resolve_fn=resolve_fn, details_fn=details_fn, explain_fn=explain_fn,
+                      is_alert_channel=is_alert_channel)
 
     @app.event("message")
     def on_message(event, body):

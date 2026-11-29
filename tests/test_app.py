@@ -43,6 +43,7 @@ def client(monkeypatch):
     monkeypatch.setattr(db_app, "_alert_executor", SyncExecutor())   # run alerts inline so tests are deterministic
     db_app._alert_state.clear()
     db_app._similar_cache.clear()
+    db_app._alert_channels.clear()
     with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
         cur.execute("TRUNCATE employee, error_logs, resolutions RESTART IDENTITY")
     c = db_app.app.test_client()
@@ -765,3 +766,20 @@ def test_opening_an_error_twice_searches_for_similar_errors_once(client, monkeyp
     monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: searches.append(q) or [])
     client.get("/api/errors/1"); client.get("/api/errors/1")
     assert len(searches) == 1                                            # one paid embedding call, not one per click
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({}, {"debug": False, "start_bot": True}),                                      # default: no debugger
+    ({"FLASK_DEBUG": "0"}, {"debug": False, "start_bot": True}),
+    ({"FLASK_DEBUG": "1"}, {"debug": True, "start_bot": False}),                    # the file watcher process
+    ({"FLASK_DEBUG": "1", "WERKZEUG_RUN_MAIN": "true"}, {"debug": True, "start_bot": True}),   # the server it runs
+])
+def test_debug_mode_is_off_unless_asked_and_the_bot_starts_once(env, expected):
+    assert db_app.server_settings(env) == expected
+
+
+def test_a_channel_counts_as_an_alert_channel_once_an_alert_was_posted_there(client):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    assert db_app.is_alert_channel("C1") is False
+    db_app.link_alert(1, "C1", "1.0")
+    assert db_app.is_alert_channel("C1") is True and db_app.is_alert_channel("C2") is False

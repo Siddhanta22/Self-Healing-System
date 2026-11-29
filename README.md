@@ -42,7 +42,7 @@ Self-Heal doesn't replace the engineer. Apart from retrying temporary failures, 
 - **Posts the result to Slack** as the @SelfHeal bot. Repeats of the same error within 10 minutes are counted, not re-alerted.
 - **Remembers how errors were fixed.** Each alert has a **Resolve** button. It asks "What fixed it?" (optional), marks the alert's error and the repeats grouped under it as resolved, turns the alert green and says so in its thread. When the same error happens again, the new alert shows "✅ Fixed before (Nov 28, Ann): …", and the LLM is given that fix, and fixes for similar errors, as context for its analysis and its answers.
 - **Explains in depth on request.** The alert stays short; its **Details** button opens a fuller explanation, the error's history and the complete error (see [What an alert looks like](#what-an-alert-looks-like)).
-- **Answers follow-up questions in Slack.** Reply in an alert's thread and @SelfHeal answers about that error, keeping track of the conversation so far. Mention it anywhere ("@SelfHeal what failed most today?") for a general question. Once it has answered in a thread, follow-ups there need no @mention. Answers are short unless you ask for more.
+- **Answers follow-up questions in Slack.** Reply in an alert's thread and @SelfHeal answers about that error, keeping track of the conversation so far. Mention it in the alerts channel ("@SelfHeal what failed most today?") for a general question. It answers only in channels where it has posted alerts, since its answers draw on the database schema and recent errors; anywhere else it says so and stops. Once it has answered in a thread, follow-ups there need no @mention. Answers are short unless you ask for more.
 - **Gives you a dashboard** that refreshes itself every 10 seconds, with employee records, error counts, each error's status (🔴 Open, ✅ Resolved, 🩹 Recovered), filters by severity and category plus "Open only", repeat counts, a detail view for each error (full message, how often it has happened, retries, who resolved it and how, similar past errors), and toast messages for new errors. Each error links to its Slack thread ("Open in Slack"), so the overview and the conversation are one click apart.
 
 The app that triggers the errors is a small employee directory (add and view employees). It exists so the whole pipeline can be run and demoed end to end against a real PostgreSQL database.
@@ -202,7 +202,10 @@ APP_URL=http://127.0.0.1:5001   # used for the "Open in dashboard" button in ale
 
 The app needs the bot settings, the webhook, or both. With only the webhook, alerts arrive but nobody answers replies.
 
-Optional: `CORS_ORIGINS=https://a.example,https://b.example` lets those sites call the API. By default no cross-origin access is allowed, since the dashboard is served by the app itself.
+Optional:
+- `CORS_ORIGINS=https://a.example,https://b.example` lets those sites call the API. By default no cross-origin access is allowed, since the dashboard is served by the app itself.
+- `ALLOWED_HOSTS=localhost,127.0.0.1,::1` (the default) lists the host names the app answers to. Requests for any other name are refused, so a website can't reach the local API by pointing its own domain at your machine (DNS rebinding). Add a name here if you open the app through one.
+- `FLASK_DEBUG=1` turns on Flask's debug mode: auto-reload on code changes and the in-browser debugger. It is off by default, because that debugger runs any code for whoever can reach the app.
 
 ### Set up the Slack bot
 
@@ -280,6 +283,7 @@ Run the tests after any upgrade before committing it.
 ## Known limitations
 
 - Not deployed anywhere. It runs locally and doesn't handle live traffic.
+- The dashboard and its API have no login. Anyone who can reach the app can read the employees and errors and add employees. By default Flask listens only on your own machine, and requests for host names outside `ALLOWED_HOSTS` are refused; putting it on a network would need authentication first.
 - The app uses a pool of 10 database connections, one per request, and runs on Flask's development server. Beyond that many simultaneous requests, further ones wait up to 10 seconds for a free connection.
 - The bot runs inside the app's process and is started by `uv run python db_app.py`, so it answers only while the app is running. A production server such as gunicorn would need it started another way.
 - Only alerts posted by the bot can be replied to. Alerts sent through the backup webhook, or posted before the bot was set up, have no thread the bot recognises.
