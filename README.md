@@ -152,7 +152,8 @@ Anything that doesn't match is labelled `UNKNOWN` (MEDIUM) and still gets an exp
 
 ### Prerequisites
 
-- Python 3.10 or newer
+- Python 3.10, 3.11 or 3.12 (uv installs one for you if needed)
+- [uv](https://docs.astral.sh/uv/), the package manager: `brew install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`
 - A running PostgreSQL instance
 - An OpenAI API key
 - A Slack workspace where you can install an app (see [Set up the Slack bot](#set-up-the-slack-bot)). A bare incoming webhook is enough for alerts without the bot
@@ -218,9 +219,11 @@ At [api.slack.com/apps](https://api.slack.com/apps), create an app (or open your
 ### 3. Install and start
 
 ```bash
-pip install -r requirements.txt
-python3 db_app.py
+uv sync                    # creates .venv and installs exactly the versions in uv.lock
+uv run python db_app.py
 ```
+
+Without uv, `pip install -r requirements.txt` installs the same versions; that file is generated from `uv.lock`.
 
 ### 4. Open it
 
@@ -238,13 +241,26 @@ The app runs on port 5001 (set `PORT` in `.env` to change it). It avoids 5000 be
 ## Tests
 
 ```bash
-python3 -m pytest                      # unit tests only; the integration tests are skipped
+uv run pytest                          # unit tests only; the integration tests are skipped
 
 createdb self_healing_test             # a throwaway database: its tables are emptied on every test
-TEST_DATABASE_URL=postgresql://localhost/self_healing_test python3 -m pytest
+TEST_DATABASE_URL=postgresql://localhost/self_healing_test uv run pytest
 ```
 
 The integration tests cover the employee endpoints, duplicate and lock errors, 40 simultaneous requests (a regression test for lost writes), index lookup, posting alerts by bot or webhook, linking alerts to their errors, what the bot sends to OpenAI, automatic retries (a lock that clears mid-retry, one that never does, dropped connections), resolving an alert and its grouped repeats, past fixes reaching new alerts and answers masked, and the Details explanation (written once from masked text, saved, and refreshed after a resolve). The unit tests cover the alert and popup layouts, the bot's message handling (which messages it answers or ignores, thread history, repeated events, rate limits), and the Resolve and Details buttons and popups with a fake Slack client. OpenAI and Slack are never called.
+
+## Dependencies
+
+Managed with [uv](https://docs.astral.sh/uv/). `pyproject.toml` lists the packages the app uses directly, each allowed to move only within its current major version; `uv.lock` pins every package, including the ones pulled in underneath, so every machine installs the same set.
+
+```bash
+uv add <package>                        # add one (updates both files)
+uv lock --upgrade-package <package>     # upgrade one, within its major version
+uv sync                                 # install exactly what uv.lock says
+uv export --frozen --no-dev --no-hashes --no-emit-project --no-header --no-annotate -o requirements.txt   # after any change
+```
+
+Run the tests after any upgrade before committing it.
 
 ## Project layout
 
@@ -253,17 +269,19 @@ The integration tests cover the employee endpoints, duplicate and lock errors, 4
 | `db_app.py` | The application: routes, connection pool, RAG pipeline, background alerts, the answers @SelfHeal gives |
 | `slack_bot.py` | @SelfHeal: which Slack messages it answers, thread history, rate limits, the Resolve and Details buttons, and the Socket Mode connection |
 | `error_utils.py` | Error classification, masking of personal data, the alert and popup layouts (no I/O) |
+| `pyproject.toml`, `uv.lock` | Dependencies: the direct ones with their allowed ranges, and every package pinned exactly (see [Dependencies](#dependencies)) |
+| `requirements.txt` | Generated from `uv.lock` for plain pip; don't edit by hand |
 | `tests/` | Unit tests, plus integration tests that run when `TEST_DATABASE_URL` is set (see [Tests](#tests)) |
 | `templates/` | Dashboard (`index.html`) |
 | `static/styles.css` | Styling |
-| `error_vectordb.py`, `empty_vectordb.py`, `llm.py` | Standalone helper scripts: add one error to the index, rebuild the whole index from `error_logs` (`python3 empty_vectordb.py`, worth running once after upgrading), and a retrieval test |
+| `error_vectordb.py`, `empty_vectordb.py`, `llm.py` | Standalone helper scripts: add one error to the index, rebuild the whole index from `error_logs` (`uv run python empty_vectordb.py`, worth running once after upgrading), and a retrieval test |
 | `faiss_index/` | The vector index on disk, created at runtime and gitignored |
 
 ## Known limitations
 
 - Not deployed anywhere. It runs locally and doesn't handle live traffic.
 - The app uses a pool of 10 database connections, one per request, and runs on Flask's development server. Beyond that many simultaneous requests, further ones wait up to 10 seconds for a free connection.
-- The bot runs inside the app's process and is started by `python3 db_app.py`, so it answers only while the app is running. A production server such as gunicorn would need it started another way.
+- The bot runs inside the app's process and is started by `uv run python db_app.py`, so it answers only while the app is running. A production server such as gunicorn would need it started another way.
 - Only alerts posted by the bot can be replied to. Alerts sent through the backup webhook, or posted before the bot was set up, have no thread the bot recognises.
 - Email addresses and quoted values are masked before an error is sent to OpenAI or stored in the index. Other personal data, such as a name that appears unquoted in an error message, is not detected. The Slack alert shows the original error.
 - The LLM's answer is not checked before it goes to Slack. A confident but wrong fix is possible, which is why nothing is applied automatically.

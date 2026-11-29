@@ -1,0 +1,30 @@
+[project]
+name = "self-heal"
+version = "0.1.0"
+description = "Errors that arrive already explained: database errors classified, explained by an LLM and posted to Slack."
+readme = "README.md"
+requires-python = ">=3.10,<3.13"   # numpy<2 (needed by faiss-cpu 1.7) has no builds for 3.13+
+# Exact versions live in uv.lock. These ranges stay within each package's current major
+# version, so `uv lock --upgrade-package <name>` never jumps a major by accident.
+dependencies = [
+    "flask>=2.3.3,<3",
+    "flask-cors>=4.0.0,<5",
+    "psycopg2-binary>=2.9.7,<3",
+    "requests>=2.32.5,<3",
+    "python-dotenv>=1.2.4,<2",
+    "langchain>=1.4.10,<2",
+    "langchain-core>=1.7.7,<2",
+    "langchain-classic>=1.0.0,<2",
+    "langchain-community>=0.4.1,<0.5",
+    "langchain-openai>=1.1.7,<2",
+    "openai>=1.109.1,<2",
+    "faiss-cpu>=1.7.4,<2",
+    "numpy<2",
+    "slack-bolt>=1.30.0,<2",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv]
+package = false   # an app, not a library: uv installs its dependencies, not the project itself
