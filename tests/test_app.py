@@ -44,6 +44,7 @@ def client(monkeypatch):
     db_app._alert_state.clear()
     db_app._similar_cache.clear()
     db_app._alert_channels.clear()
+    db_app._not_alert_channels.clear()
     with psycopg2.connect(TEST_DB) as c, c.cursor() as cur:
         cur.execute("TRUNCATE employee, error_logs, resolutions RESTART IDENTITY")
     c = db_app.app.test_client()
@@ -770,6 +771,8 @@ def test_opening_an_error_twice_searches_for_similar_errors_once(client, monkeyp
 
 @pytest.mark.parametrize("env, expected", [
     ({}, {"debug": False, "start_bot": True}),                                      # default: no debugger
+    ({"FLASK_DEBUG": "true"}, {"debug": True, "start_bot": False}),                 # Flask's own spellings
+    ({"FLASK_DEBUG": "false"}, {"debug": False, "start_bot": True}),
     ({"FLASK_DEBUG": "0"}, {"debug": False, "start_bot": True}),
     ({"FLASK_DEBUG": "1"}, {"debug": True, "start_bot": False}),                    # the file watcher process
     ({"FLASK_DEBUG": "1", "WERKZEUG_RUN_MAIN": "true"}, {"debug": True, "start_bot": True}),   # the server it runs
@@ -783,3 +786,30 @@ def test_a_channel_counts_as_an_alert_channel_once_an_alert_was_posted_there(cli
     assert db_app.is_alert_channel("C1") is False
     db_app.link_alert(1, "C1", "1.0")
     assert db_app.is_alert_channel("C1") is True and db_app.is_alert_channel("C2") is False
+
+
+def test_the_configured_channel_id_is_an_alert_channel_before_any_alert(client, monkeypatch):
+    """A fresh install has no alerts yet; the bot must still answer in its own alerts channel."""
+    monkeypatch.setattr(db_app, "SLACK_CHANNEL", "C0ALERTS")
+    assert db_app.is_alert_channel("C0ALERTS") is True and db_app.is_alert_channel("COTHER") is False
+
+
+def test_where_the_bot_posts_an_alert_becomes_an_alert_channel(client, monkeypatch):
+    class Posted:
+        def chat_postMessage(self, **kw):
+            return {"channel": "C0NEW", "ts": "1.0"}
+    monkeypatch.setattr(db_app, "slack_client", Posted())
+    db_app.send_slack_message({"text": "alert"})
+    assert db_app.is_alert_channel("C0NEW") is True
+
+
+def test_a_newly_indexed_error_shows_up_as_similar_right_away(client, monkeypatch):
+    add(client, name="Ann", email="ann@x.com"); add(client, name="Dup", email="ann@x.com")
+    found = []
+    monkeypatch.setattr(db_app, "retrieve_docs", lambda q, k=4: list(found))
+    client.get("/api/errors/1")
+    monkeypatch.setattr(db_app, "get_vectorstore", lambda: type("VS", (), {
+        "docstore": type("D", (), {"_dict": {}})(), "add_documents": lambda self, d: None, "save_local": lambda self, p: None})())
+    db_app.index_error("a related error", "add_employee")
+    found.append("a related error")
+    assert db_app.similar_texts_cached(db_app.normalize_error(client.get("/api/errors/1").get_json()["error_message"])) == ["a related error"]

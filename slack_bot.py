@@ -73,7 +73,7 @@ class SelfHealBot:
                 return                              # top-level chatter
         allowed = self._alert_channel(channel)
         if not allowed:
-            if allowed is False and event.get("type") == "app_mention":
+            if allowed is False and event.get("type") == "app_mention" and self._allow(event["user"]):
                 self.client.chat_postMessage(channel=channel, thread_ts=thread_ts or ts, text=ALERT_CHANNEL_ONLY)
             return                                  # outside the alert channels: no data goes there
 

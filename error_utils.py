@@ -85,8 +85,8 @@ def categorize_error(error_msg: str, error_code: str = "UNKNOWN", pgcode: str = 
 
 # Any characters but spaces and the punctuation that surrounds a value in an error message,
 # so addresses in other scripts (ann@例え.テスト), which the signup form accepts, are masked too.
-_LOCAL_PART = r"[^\s@()<>\[\]'\",;:]+"          # before the @
-_DOMAIN_LABEL = r"[^\s@()<>\[\]'\",;:.]+"       # one dot-separated part after it
+_LOCAL_PART = r"[^\s@()<>\[\]'\",;:=/\\|]+"     # before the @ (not "email=" or a path before it)
+_DOMAIN_LABEL = r"[^\s@()<>\[\]'\",;:=/\\|.]+"  # one dot-separated part after it
 _EMAIL_RE = re.compile(rf"{_LOCAL_PART}@(?:{_DOMAIN_LABEL}\.)+{_DOMAIN_LABEL}")
 
 def scrub_pii(text: str) -> str:
@@ -106,7 +106,11 @@ def quote_value(value) -> str:
     """A value for our own error messages, quoted the way PostgreSQL quotes literals ('O''Brien'),
     so normalize_error masks it whole. Python's repr would switch to double quotes for a value
     with an apostrophe, and the masking would leave part of it showing."""
-    return "None" if value is None else "'" + str(value).replace("'", "''") + "'"
+    if value is None:
+        return "None"
+    # Control characters written as \n, \t like repr did, so a value can't split the message's first line
+    text = re.sub(r"[\x00-\x1f]", lambda m: repr(m.group())[1:-1], str(value))
+    return "'" + text.replace("'", "''") + "'"
 
 def normalize_error(text: str) -> str:
     """Strip the data values out of an error message, keeping its shape.

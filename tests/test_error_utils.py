@@ -421,3 +421,14 @@ def test_a_name_with_an_apostrophe_is_masked_whole():
     assert masked == ("Table lock detected while inserting employee (name='<value>', email='<value>', "
                       "department='<value>'): lock timeout")
     assert fingerprint(action("O'Brien Smith")) == fingerprint(action("Ann"))     # still the same kind of error
+
+
+def test_email_masking_keeps_the_field_name_and_path_around_it():
+    assert normalize_error("insert failed: email=ann@x.com") == "insert failed: email=<email>"
+    assert normalize_error("see ann@x.com/profile") == "see <email>/profile"
+
+
+def test_a_line_break_in_a_value_stays_on_one_line():
+    """Only the first line of an error is shown in places; a name must not split it."""
+    assert quote_value("Ann\nSmith\t") == "'Ann\\nSmith\\t'"
+    assert "\n" not in normalize_error(f"lock timeout (name={quote_value('Ann' + chr(10) + 'Smith')})")

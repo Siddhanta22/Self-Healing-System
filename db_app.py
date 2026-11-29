@@ -88,6 +88,7 @@ def send_slack_message(message, webhook_message=None):
         try:
             r = slack_client.chat_postMessage(channel=SLACK_CHANNEL, text=payload.get("text", ""),
                                               attachments=payload.get("attachments"))
+            _alert_channels.add(r["channel"])        # Slack answers with the channel's ID, even for a name
             return {"via": "bot", "channel": r["channel"], "ts": r["ts"]}
         except Exception as e:
             print("Bot could not post the alert; falling back to the webhook:", e)
@@ -257,16 +258,29 @@ def link_alert(error_id: int, channel: str, ts: str):
     with pooled_conn() as conn, conn.cursor() as cur:
         cur.execute("UPDATE error_logs SET slack_channel = %s, slack_ts = %s WHERE id = %s", (channel, ts, error_id))
         conn.commit()
+    _alert_channels.add(channel)
 
 _alert_channels = set()             # channels known to have alerts; a channel never stops being one
+_not_alert_channels = {}            # channel -> when it was last checked and had none
+NOT_ALERT_CHANNEL_SECONDS = 60
 
 def is_alert_channel(channel: str) -> bool:
-    """Has the bot posted an alert in this channel? The bot answers only there."""
-    if channel in _alert_channels:
+    """Is this where alerts go? The bot answers only there. True for the configured channel when
+    SLACK_CHANNEL is an ID (so a fresh install answers before its first alert), and for any channel
+    the bot has posted an alert in. "No" is remembered for a minute, so chatter elsewhere doesn't
+    query the database on every message."""
+    if channel in _alert_channels or channel == SLACK_CHANNEL:
         return True
+    checked = _not_alert_channels.get(channel)
+    if checked and time.monotonic() - checked < NOT_ALERT_CHANNEL_SECONDS:
+        return False
     if db_fetch("SELECT 1 FROM error_logs WHERE slack_channel = %s LIMIT 1;", (channel,)):
         _alert_channels.add(channel)
+        _not_alert_channels.pop(channel, None)
         return True
+    if len(_not_alert_channels) > 1000:
+        _not_alert_channels.clear()
+    _not_alert_channels[channel] = time.monotonic()
     return False
 
 def resolve_alert(error_id: int, user_id: str, user_name: str, note: str) -> bool:
@@ -472,7 +486,9 @@ def index_error(text: str, source: str) -> bool:
             return False
         vs.add_documents([Document(page_content=text, metadata={"source": source})])
         vs.save_local(INDEX_DIR)
-        return True
+    with _similar_cache_lock:
+        _similar_cache.clear()          # a new entry can be similar to anything already looked up
+    return True
 
 template = """Answer the question using the context below if it's relevant. If the context is empty or not relevant to the question, answer from your own knowledge instead of refusing.
 
@@ -1102,7 +1118,7 @@ def server_settings(env) -> dict:
     reach the app. Debug mode also runs this file twice, a file watcher and the server it
     restarts on changes (which has WERKZEUG_RUN_MAIN set); only the server connects the bot,
     or it would answer twice."""
-    debug = env.get("FLASK_DEBUG") == "1"
+    debug = env.get("FLASK_DEBUG", "").strip().lower() not in ("", "0", "false", "no")   # as Flask reads it
     return {"debug": debug, "start_bot": not debug or env.get("WERKZEUG_RUN_MAIN") == "true"}
 
 if __name__ == '__main__':

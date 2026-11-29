@@ -405,3 +405,10 @@ def test_if_the_alert_channels_cant_be_checked_nothing_is_answered():
     bot = make_bot(is_alert_channel=down)
     bot.handle_event(mention("what broke today?"), "Ev1")
     assert bot.calls == []
+
+
+def test_the_notice_outside_alert_channels_is_rate_limited_too():
+    bot = make_bot(is_alert_channel=lambda ch: False, max_per_minute=2)
+    for i in range(5):
+        bot.handle_event({**mention("hi", ts=f"20{i}.000"), "channel": "COTHER"}, f"Ev{i}")
+    assert len(bot.client.posts) <= 3                    # two notices, then at most one "slow down"
