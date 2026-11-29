@@ -769,15 +769,21 @@ def test_opening_an_error_twice_searches_for_similar_errors_once(client, monkeyp
     assert len(searches) == 1                                            # one paid embedding call, not one per click
 
 
+WATCHER, SERVER = {}, {"WERKZEUG_RUN_MAIN": "true"}      # auto-reload runs two processes: a file watcher and the server
+
+
 @pytest.mark.parametrize("env, expected", [
-    ({}, {"debug": False, "start_bot": True}),                                      # default: no debugger
-    ({"FLASK_DEBUG": "true"}, {"debug": True, "start_bot": False}),                 # Flask's own spellings
-    ({"FLASK_DEBUG": "false"}, {"debug": False, "start_bot": True}),
-    ({"FLASK_DEBUG": "0"}, {"debug": False, "start_bot": True}),
-    ({"FLASK_DEBUG": "1"}, {"debug": True, "start_bot": False}),                    # the file watcher process
-    ({"FLASK_DEBUG": "1", "WERKZEUG_RUN_MAIN": "true"}, {"debug": True, "start_bot": True}),   # the server it runs
+    # Default: reloads on code changes, but no in-browser debugger
+    (WATCHER, {"debugger": False, "reload": True, "start_bot": False}),
+    (SERVER, {"debugger": False, "reload": True, "start_bot": True}),
+    # The debugger only when asked, in Flask's own spellings
+    ({**SERVER, "FLASK_DEBUG": "1"}, {"debugger": True, "reload": True, "start_bot": True}),
+    ({**SERVER, "FLASK_DEBUG": "true"}, {"debugger": True, "reload": True, "start_bot": True}),
+    ({**SERVER, "FLASK_DEBUG": "false"}, {"debugger": False, "reload": True, "start_bot": True}),
+    # Without auto-reload there is one process, so the bot starts in it
+    ({"FLASK_RELOAD": "0"}, {"debugger": False, "reload": False, "start_bot": True}),
 ])
-def test_debug_mode_is_off_unless_asked_and_the_bot_starts_once(env, expected):
+def test_reload_is_on_the_debugger_off_and_the_bot_starts_once(env, expected):
     assert db_app.server_settings(env) == expected
 
 

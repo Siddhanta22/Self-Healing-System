@@ -1113,16 +1113,24 @@ def start_slack_bot():
     except Exception as e:
         print("⚠️  Could not connect @SelfHeal to Slack:", e)
 
+def _flag(value, default: bool) -> bool:
+    """An on/off setting read the way Flask reads FLASK_DEBUG: 0, false and no are off."""
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() not in ("0", "false", "no")
+
 def server_settings(env) -> dict:
-    """Debug mode only when FLASK_DEBUG=1: its in-browser debugger runs any code for whoever can
-    reach the app. Debug mode also runs this file twice, a file watcher and the server it
-    restarts on changes (which has WERKZEUG_RUN_MAIN set); only the server connects the bot,
-    or it would answer twice."""
-    debug = env.get("FLASK_DEBUG", "").strip().lower() not in ("", "0", "false", "no")   # as Flask reads it
-    return {"debug": debug, "start_bot": not debug or env.get("WERKZEUG_RUN_MAIN") == "true"}
+    """Auto-reload on code changes is on (FLASK_RELOAD=0 turns it off). Flask's in-browser
+    debugger is off unless FLASK_DEBUG=1, because it runs any code for whoever can reach the app.
+    Auto-reload runs this file twice, a file watcher and the server it restarts (which has
+    WERKZEUG_RUN_MAIN set); only the server connects the bot, or it would answer twice."""
+    reload = _flag(env.get("FLASK_RELOAD"), default=True)
+    return {"debugger": _flag(env.get("FLASK_DEBUG"), default=False), "reload": reload,
+            "start_bot": not reload or env.get("WERKZEUG_RUN_MAIN") == "true"}
 
 if __name__ == '__main__':
     settings = server_settings(os.environ)
     if settings["start_bot"]:
         start_slack_bot()
-    app.run(debug=settings["debug"], port=PORT)
+    app.run(port=PORT, debug=settings["debugger"], use_debugger=settings["debugger"],
+            use_reloader=settings["reload"])

@@ -205,7 +205,7 @@ The app needs the bot settings, the webhook, or both. With only the webhook, ale
 Optional:
 - `CORS_ORIGINS=https://a.example,https://b.example` lets those sites call the API. By default no cross-origin access is allowed, since the dashboard is served by the app itself.
 - `ALLOWED_HOSTS=localhost,127.0.0.1,::1` (the default) lists the host names the app answers to. Requests for any other name are refused, so a website can't reach the local API by pointing its own domain at your machine (DNS rebinding). Add a name here if you open the app through one.
-- `FLASK_DEBUG=1` turns on Flask's debug mode: auto-reload on code changes and the in-browser debugger. It is off by default, because that debugger runs any code for whoever can reach the app.
+- The app reloads itself when you edit the code; `FLASK_RELOAD=0` turns that off. `FLASK_DEBUG=1` also turns on Flask's in-browser debugger, which is off by default because it runs any code for whoever can reach the app.
 
 ### Set up the Slack bot
 
