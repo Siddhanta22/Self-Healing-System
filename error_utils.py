@@ -83,7 +83,11 @@ def categorize_error(error_msg: str, error_code: str = "UNKNOWN", pgcode: str = 
         return "UNKNOWN", "MEDIUM", False
 
 
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# Any characters but spaces and the punctuation that surrounds a value in an error message,
+# so addresses in other scripts (ann@例え.テスト), which the signup form accepts, are masked too.
+_LOCAL_PART = r"[^\s@()<>\[\]'\",;:]+"          # before the @
+_DOMAIN_LABEL = r"[^\s@()<>\[\]'\",;:.]+"       # one dot-separated part after it
+_EMAIL_RE = re.compile(rf"{_LOCAL_PART}@(?:{_DOMAIN_LABEL}\.)+{_DOMAIN_LABEL}")
 
 def scrub_pii(text: str) -> str:
     """Mask email addresses before text leaves the system (LLM prompts, the
@@ -97,6 +101,12 @@ def slack_escape(text: str) -> str:
 _QUOTED_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
 _FAILING_ROW_RE = re.compile(r"Failing row contains \(.*\)", re.DOTALL)
 _NONE_VALUE_RE = re.compile(r"=None\b")
+
+def quote_value(value) -> str:
+    """A value for our own error messages, quoted the way PostgreSQL quotes literals ('O''Brien'),
+    so normalize_error masks it whole. Python's repr would switch to double quotes for a value
+    with an apostrophe, and the masking would leave part of it showing."""
+    return "None" if value is None else "'" + str(value).replace("'", "''") + "'"
 
 def normalize_error(text: str) -> str:
     """Strip the data values out of an error message, keeping its shape.

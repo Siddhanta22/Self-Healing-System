@@ -21,7 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from error_utils import (categorize_error, normalize_error, fingerprint,
-                         build_slack_payload, build_recovered_payload, history_text)
+                         build_slack_payload, build_recovered_payload, history_text, quote_value)
 
 # Port 5000 is taken by AirPlay Receiver on macOS, so default to 5001.
 PORT = int(os.getenv("PORT", "5001"))
@@ -910,7 +910,8 @@ def add_employee():  # add a new employee to the database
                 if cur.fetchone() != (data["name"], data["department"]):
                     raise
 
-    action = f"inserting employee (name={data['name']!r}, email={data['email']!r}, department={data['department']!r})"
+    action = (f"inserting employee (name={quote_value(data['name'])}, email={quote_value(data['email'])}, "
+              f"department={quote_value(data['department'])})")
     try:
         _, failure = run_with_retry(insert, "add_employee", action)
     except Exception as e:

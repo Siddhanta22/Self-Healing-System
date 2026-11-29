@@ -1,7 +1,7 @@
 import pytest
 from psycopg2 import errorcodes
 from error_utils import (build_recovered_payload, mark_resolved, parse_analysis, fallback_title, short_error,
-                         details_view, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint, history_text)
+                         details_view, categorize_error, normalize_error, markdown_to_slack, slack_escape, clip_for_slack, build_slack_payload, fingerprint, history_text, quote_value)
 
 
 @pytest.mark.parametrize("pgcode,expected", [
@@ -403,3 +403,21 @@ def test_long_text_is_not_cut_inside_an_escaped_character():
     view = details_view(details(error_message="x" * 2899 + "<" + "y" * 100))
     chunks = [b["text"]["text"] for b in view["blocks"] if b["type"] == "section" and b["text"]["text"].startswith("```")]
     assert "&lt;" in "".join(chunks) and not any(c.rstrip("`").endswith(("&", "&l", "&lt")) for c in chunks)
+
+
+# --- Masking gaps found by code scanning ----------------------------------------------------------
+
+def test_non_english_email_addresses_are_masked():
+    dup = 'duplicate key value violates unique constraint "employee_email_key"\nDETAIL:  Key (email)=(ann@例え.テスト) already exists.'
+    assert "ann@" not in normalize_error(dup) and "<email>" in normalize_error(dup)
+    assert normalize_error("contact ünïcode.user@bücher.de now") == "contact <email> now"
+
+
+def test_a_name_with_an_apostrophe_is_masked_whole():
+    def action(name):
+        return (f"Table lock detected while inserting employee (name={quote_value(name)}, "
+                f"email={quote_value('ob@x.com')}, department={quote_value(None)}): lock timeout")
+    masked = normalize_error(action("O'Brien Smith"))
+    assert masked == ("Table lock detected while inserting employee (name='<value>', email='<value>', "
+                      "department='<value>'): lock timeout")
+    assert fingerprint(action("O'Brien Smith")) == fingerprint(action("Ann"))     # still the same kind of error
